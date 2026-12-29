@@ -116,7 +116,7 @@ test('one writer drains the bounded queue and records a gap for overflow without
   await closing;
   assert.deepEqual(rows.map(row => row.eventType), ['session_started', 'attempt_started', 'collection_error']);
   assert.equal(rows.find(row => row.eventType === 'collection_error')?.reasonCode, 'QUEUE_FULL');
-  assert.deepEqual(collector.getStatus(), { enabled: false, warnings: [] });
+  assert.deepEqual(collector.getStatus(), { enabled: false, warnings: ['QUEUE_FULL'] });
 });
 
 test('a real write failure raises a safe warning and a recovery row precedes resumed collection', { timeout: 5000 }, async t => {
@@ -155,7 +155,7 @@ test('a real write failure raises a safe warning and a recovery row precedes res
   await writeFile(path, prefix);
   assert.equal(collector.record(sessionId, { ...attempt, attemptId: 'a2' }), true);
   await collector.stop();
-  assert.deepEqual(collector.getStatus(), { enabled: false, warnings: [] });
+  assert.deepEqual(collector.getStatus(), { enabled: false, warnings: ['WRITE_FAILED'] });
   const rows = await readEvents(directory, sessionId);
   assert.deepEqual(rows.map(row => row.eventType), ['session_started', 'collection_error', 'attempt_started']);
   const marker = rows.find(row => row.eventType === 'collection_error');

@@ -66,6 +66,37 @@ test('approval timeout and external disconnect never invoke executor', async () 
     const result = await pending; assert.equal(result.status, 'not_executed'); assert.equal(broker.state(), undefined); assert.equal(launches, 0);
   }
 });
+test('decision duration starts at the first valid display acknowledgement', async () => {
+  const events: TelemetryEvent[] = [];
+  const collector = createTelemetryCollector({ storage: { async append(event) { events.push(event); } } });
+  assert.ok(collector.start({ mode: 'B', client: 'unknown', source: 'guard' }));
+  const broker = createApprovalBroker();
+  let time = 0;
+  const instance = createExecutionService(dependencies({
+    approve: broker.request,
+    explain: async action => ({ actionId: action.actionId, status: 'unavailable', error: { code: 'TIMEOUT', message: 'Unavailable' } }),
+  }), { collector, monotonicNow: () => time });
+  const result = instance.run(request());
+  await pause();
+  const card = broker.state()!;
+  time = 100;
+  assert.equal(broker.shown(card.action.actionId, 'wrong'), false);
+  time = 150;
+  assert.equal(broker.shown(card.action.actionId, card.nonce), true);
+  time = 170;
+  assert.equal(broker.shown(card.action.actionId, card.nonce), true);
+  time = 175;
+  assert.equal(broker.submit(card.action.actionId, card.nonce, 'allow_once_without_explanation'), true);
+  assert.equal((await result).status, 'completed');
+  await collector.stop();
+
+  const shown = events.filter(event => event.eventType === 'decision_requested');
+  assert.deepEqual(shown.map(event => event.choices), [['deny', 'allow_once_without_explanation']]);
+  const decision = events.find(event => event.eventType === 'decision_finished');
+  assert.equal(decision?.userDecision, 'allow_once_without_explanation');
+  assert.equal(decision.durationMs, 25);
+  assert.equal(decision.attemptId, shown[0]?.attemptId);
+});
 test('changed files after explanation invalidate approval', async () => {
   writeFileSync(join(root, 'sample.txt'), 'before'); let launches = 0;
   const events: TelemetryEvent[] = [];
@@ -206,7 +237,10 @@ test('telemetry times automatic check, recheck, and executor separately and pass
   const related = events.filter(event => 'attemptId' in event);
   assert.ok(related.every(event => event.attemptId === approvalAttemptId));
   assert.deepEqual(related.map(event => event.eventType),
-    ['attempt_started', 'rules_checked', 'llm_finished', 'rules_checked', 'attempt_finished']);
+    ['attempt_started', 'rules_checked', 'llm_finished', 'decision_finished', 'rules_checked', 'attempt_finished']);
+  const decision = related.find(event => event.eventType === 'decision_finished');
+  assert.equal(decision?.userDecision, 'allow_once');
+  assert.equal(decision.durationMs, undefined);
   assert.deepEqual(related.filter(event => event.eventType === 'rules_checked').map(({ phase, durationMs }) => [phase, durationMs]),
     [['initial', 2], ['recheck', 5]]);
   assert.equal(related.find(event => event.eventType === 'llm_finished')?.durationMs, 7);

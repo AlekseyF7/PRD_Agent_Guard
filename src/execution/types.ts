@@ -18,7 +18,7 @@ export interface ExecutionDependencies {
   readonly check: (input: unknown) => CheckResult;
   readonly explain: (action: Action, observe?: (observation: LlmObservation) => void) => Promise<Explanation>;
   readonly explanationModel?: string;
-  readonly approve: (request: ApprovalRequest, signal: AbortSignal, telemetry?: AttemptTelemetry) => Promise<UserDecision>;
+  readonly approve: (request: ApprovalRequest, signal: AbortSignal, telemetry?: AttemptTelemetry, shown?: () => void) => Promise<UserDecision>;
   readonly execute: (action: Action, signal: AbortSignal) => Promise<ProcessResult>;
   readonly shell: ShellProfile;
   readonly approvalTimeoutMs: number;
@@ -30,6 +30,7 @@ export interface AttemptView {
   readonly explanation?: Explanation;
 }
 export interface HistoryEntry {
+  readonly historyId: number;
   readonly finishedAt: string;
   readonly command?: string;
   readonly cwd?: string;

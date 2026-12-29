@@ -36,6 +36,7 @@ export function createExecutionService(initial: ExecutionDependencies, {
   let view: AttemptView | undefined;
   let last: ExecutionResult | undefined;
   const history: HistoryEntry[] = [];
+  const detailAttempts = new Map<number, AttemptTelemetry>();
   let historyVersion = 0;
   let closed = false;
   let running: Promise<ExecutionResult> | undefined;
@@ -148,12 +149,31 @@ export function createExecutionService(initial: ExecutionDependencies, {
       const waitController = new AbortController();
       const waitSignal = AbortSignal.any([signal, waitController.signal]);
       const timer = setTimeout(() => waitController.abort(), current.approvalTimeoutMs);
-      try { decision = await abortable(current.approve({ action, explanation, shell: current.shell }, waitSignal, telemetry), waitSignal); }
-      catch { return no(signal.aborted ? 'CANCELLED' : waitController.signal.aborted ? 'NO_ANSWER' : 'APPROVAL_ERROR', 'Разрешение не получено.', action.actionId); }
-      finally { clearTimeout(timer); waitController.abort(); }
+      const expected = explanation.status === 'available' ? 'allow_once' : 'allow_once_without_explanation';
+      let shownAt: number | undefined;
+      const shown = telemetry && (() => {
+        if (shownAt !== undefined || waitSignal.aborted) return;
+        shownAt = monotonicNow();
+        telemetry.record({ eventType: 'decision_requested', choices: ['deny', expected] });
+      });
+      const finishDecision = (userDecision: UserDecision['outcome']) => {
+        telemetry?.record({ eventType: 'decision_finished', userDecision,
+          ...(shownAt !== undefined ? { durationMs: monotonicNow() - shownAt } : {}),
+        });
+      };
+      try {
+        decision = await abortable(current.approve({ action, explanation, shell: current.shell }, waitSignal, telemetry, shown), waitSignal);
+      } catch {
+        const outcome = signal.aborted ? 'cancel' : waitController.signal.aborted ? 'no_answer' : 'error';
+        finishDecision(outcome);
+        const code = outcome === 'cancel' ? 'CANCELLED' : outcome === 'no_answer' ? 'NO_ANSWER' : 'APPROVAL_ERROR';
+        return no(code, 'Разрешение не получено.', action.actionId);
+      } finally { clearTimeout(timer); waitController.abort(); }
+      const outcome = decision.outcome;
+      const wrongApproval = (outcome === 'allow_once' || outcome === 'allow_once_without_explanation') && outcome !== expected;
+      finishDecision(decision.actionId === action.actionId && !wrongApproval ? outcome : 'error');
       if (signal.aborted) return no('CANCELLED', 'Попытка отменена.', action.actionId);
       if (decision.actionId !== action.actionId) return no('ACTION_MISMATCH', 'Решение относится к другому действию.', action.actionId);
-      const expected = explanation.status === 'available' ? 'allow_once' : 'allow_once_without_explanation';
       if (decision.outcome !== expected) return no(decision.outcome === 'deny' ? 'DENIED' : 'NO_APPROVAL', 'Действие не разрешено.', action.actionId);
       const rechecked = check({ command: action.command, cwd: action.cwd }, 'recheck');
       if (rechecked.decision !== 'ask' || rechecked.action.command !== action.command || rechecked.action.cwd !== action.cwd || JSON.stringify(rechecked.action.affectedPaths) !== JSON.stringify(action.affectedPaths) || footprint(action) !== before) return no('STALE_ACTION', 'Условия изменились; требуется новая проверка.', action.actionId);
@@ -197,13 +217,14 @@ export function createExecutionService(initial: ExecutionDependencies, {
       const clip = (text: string, limit: number) => { if (text.length > limit) { shortened = true; return text.slice(0, limit); } return text; };
       const brief = result.status === 'not_executed' ? result : Object.freeze({ ...result, stdout: clip(result.stdout, 4096), stderr: clip(result.stderr, 4096) });
       const explanation = attempt?.explanation;
-      const entry = { finishedAt: new Date().toISOString(),
+      const entry = { historyId: ++historyVersion, finishedAt: new Date().toISOString(),
         ...(action ? { command: clip(action.command, 8192), cwd: action.cwd } : {}),
         ...(explanation ? { explanation: clip(explanation.status === 'available' ? explanation.text : explanation.error.message, 4096) } : {}),
         ...(decision ? { decision: decision.outcome } : {}),
         result: brief, shortened };
-      history.push(Object.freeze(entry)); if (history.length > 50) history.shift();
-      historyVersion++;
+      history.push(Object.freeze(entry));
+      if (telemetry) detailAttempts.set(entry.historyId, telemetry);
+      if (history.length > 50) detailAttempts.delete(history.shift()!.historyId);
     }
     return result;
   }
@@ -219,6 +240,9 @@ export function createExecutionService(initial: ExecutionDependencies, {
     },
     state: () => ({ active: view, last, historyCount: history.length, historyVersion }),
     history: () => Object.freeze([...history]),
+    detailsOpened(historyId: number): void {
+      detailAttempts.get(historyId)?.record({ eventType: 'details_opened' });
+    },
     cancel: () => active?.abort(),
     replace(next: ExecutionDependencies) { active?.abort(); deps = next; },
     async close() {

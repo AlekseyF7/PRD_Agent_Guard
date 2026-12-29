@@ -40,6 +40,7 @@ export function createTelemetryStorage(directory = telemetryDirectory()) {
   }
 
   return {
+    directory,
     listSessions: journals.listSessions,
     readSessions: (ids: readonly string[]) => readTelemetry(journals, ids),
     // Use the owning collector for cleanup while a writer can still be active.

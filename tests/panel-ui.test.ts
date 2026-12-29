@@ -74,6 +74,14 @@ test('bridge restricts records and methods to the local approval API', () => {
   assert.equal(parseUiMessage({ type: 'guard-request', id: 1, path: 'https://foreign.invalid/' }), undefined);
   assert.equal(parseUiMessage({ type: 'guard-request', id: 1, path: '/api/state', body: { approve: true } }), undefined);
   assert.equal(parseUiMessage({ type: 'guard-request', id: 1, path: '/api/decision', body: { actionId: id, nonce: 'n', outcome: 'allow_all' } }), undefined);
+  const message = (path: string, body?: unknown) => ({ type: 'guard-request', id: 1, path, ...(body === undefined ? {} : { body }) });
+  assert.ok(parseUiMessage(message('/api/decision-shown', { actionId: id, nonce: 'n' })));
+  assert.ok(parseUiMessage(message('/api/details-opened', { historyId: 1 })));
+  assert.ok(parseUiMessage(message('/api/telemetry')));
+  assert.ok(parseUiMessage(message('/api/telemetry', { operation: 'export', sessionIds: [id] })));
+  assert.equal(parseUiMessage(message('/api/decision-shown', { actionId: id, nonce: 'n', outcome: 'allow_once' })), undefined);
+  assert.equal(parseUiMessage(message('/api/telemetry', { operation: 'start', consent: false })), undefined);
+  assert.equal(parseUiMessage(message('/api/telemetry', { operation: 'export', sessionIds: [id], destination: 'https://outside.invalid' })), undefined);
 });
 test('host alone attaches credentials and fixed Origin; UI does not supply headers', async () => {
   const secret = 'b'.repeat(64);
@@ -99,12 +107,14 @@ test('execution state is blue and offers cancellation without approval buttons',
 });
 test('disconnect preserves last known result and hides stale actions', async t => {
   let online = true; let poll!: () => void;
-  const state = { workspaceRoot: '/synthetic', last: complete };
+  const state = { workspaceRoot: '/synthetic', last: complete,
+    telemetry: { enabled: false, directory: '/test/telemetry', warnings: ['WRITE_FAILED'] } };
   const dom = new JSDOM(approvalPage('test-nonce'), { runScripts: 'dangerously', url: 'http://127.0.0.1:1234/#token=fake-test-token', beforeParse(window) {
     Object.defineProperty(window, 'AbortSignal', { value: AbortSignal });
     window.setInterval = ((callback: () => void) => { poll = callback; return 1; }) as typeof window.setInterval;
     window.fetch = async () => { if (!online) throw new TypeError('Failed to fetch'); return new Response(JSON.stringify(state)); };
   } }); t.after(() => dom.window.close()); await tick();
+  assert.match(dom.window.document.getElementById('telemetry-warning')!.textContent!, /Не удалось записать журнал/);
   online = false; poll(); await tick();
   const document = dom.window.document;
   assert.equal(document.getElementById('status')!.dataset.tone, 'offline');

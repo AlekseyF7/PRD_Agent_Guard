@@ -46,6 +46,7 @@ export function createTelemetryCollector({
   let queuedOverflows = 0;
   const queue: (TelemetryEvent | typeof overflow)[] = [];
   const warnings = new Set<TelemetryWarning>();
+  const observedWarnings = new Set<TelemetryWarning>();
 
   function sessionFields(start: SessionStarted) {
     const { mode, client, source, clientVersion, buildVersion, profileCode, participantId } = start;
@@ -62,6 +63,7 @@ export function createTelemetryCollector({
       return true;
     } catch {
       warnings.add('WRITE_FAILED');
+      observedWarnings.add('WRITE_FAILED');
       return false;
     }
   }
@@ -91,6 +93,7 @@ export function createTelemetryCollector({
       if (item === overflow) {
         queuedOverflows--;
         warnings.add('QUEUE_FULL');
+        observedWarnings.add('QUEUE_FULL');
         await reportGaps(start);
       } else {
         if (await reportGaps(start)) await append(item);
@@ -127,7 +130,7 @@ export function createTelemetryCollector({
     },
 
     getStatus() {
-      const activeWarnings = new Set(warnings);
+      const activeWarnings = new Set(observedWarnings);
       if (queuedOverflows > 0) activeWarnings.add('QUEUE_FULL');
       return { enabled: session !== undefined, warnings: [...activeWarnings] };
     },
@@ -144,6 +147,7 @@ export function createTelemetryCollector({
       }
       session = event;
       warnings.clear();
+      observedWarnings.clear();
       enqueue(session, session);
       return session.sessionId;
     },

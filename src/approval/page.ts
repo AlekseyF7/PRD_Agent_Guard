@@ -1,13 +1,17 @@
 import type { Action } from '../core/types.js';
 import type { ApprovalRequest, AttemptView, ExecutionResult, HistoryEntry } from '../execution/types.js';
+import type { TelemetryWarning } from '../telemetry/collector.js';
+import type { TelemetryReadResult } from '../telemetry/export.js';
+
 type Mode = 'browser' | 'vscode';
-interface UiState { workspaceRoot: string; active?: AttemptView; pending?: ApprovalRequest & { nonce: string }; last?: ExecutionResult; historyCount?: number; historyVersion?: number }
+interface UiState { workspaceRoot: string; active?: AttemptView; pending?: ApprovalRequest & { nonce: string }; last?: ExecutionResult; historyCount?: number; historyVersion?: number; telemetry?: TelemetryStatus }
+interface TelemetryStatus { enabled: boolean; directory: string; warnings: TelemetryWarning[] }
 
 // Kept self-contained: its compiled function body is shared by browser and Webview.
 function panelClient(mode: Mode) {
   type Bridge = { postMessage(message: unknown): void };
   const bridge = mode === 'vscode' ? (window as unknown as { acquireVsCodeApi(): Bridge }).acquireVsCodeApi() : undefined;
-  const calls = new Map<number, { resolve(value: UiState): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
+  const calls = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> | undefined }>();
   let serial = 0;
   if (bridge) window.addEventListener('message', event => {
     const message = event.data;
@@ -36,6 +40,7 @@ function panelClient(mode: Mode) {
         const label = resultLabel(entry.result);
         summary.textContent = new Date(entry.finishedAt).toLocaleTimeString() + ' · ' + label.text;
         details.dataset.tone = label.tone; details.append(summary);
+        details.ontoggle = () => { if (details.open) reportDetails(entry.historyId); };
         const line = (tag: string, text: string) => { const node = document.createElement(tag); node.textContent = text; details.append(node); };
         line('pre', entry.command ?? 'Некорректный запрос без зафиксированной команды');
         if (entry.cwd) line('small', entry.cwd);
@@ -73,16 +78,144 @@ function panelClient(mode: Mode) {
       }
     }
   }
-  async function api(path: string, body?: unknown): Promise<UiState> {
-    if (bridge) return new Promise((resolve, reject) => {
+  async function api<T = unknown>(path: string, body?: unknown): Promise<T> {
+    if (bridge) return await new Promise<unknown>((resolve, reject) => {
       const id = ++serial;
-      const timer = setTimeout(() => { calls.delete(id); reject(new Error('Нет ответа сервера.')); }, 10000);
+      const savingCsv = path === '/api/telemetry' && (body as { operation?: string } | undefined)?.operation === 'export';
+      const timeout = path === '/api/telemetry' ? 65000 : 10000;
+      const timer = savingCsv ? undefined : setTimeout(() => { calls.delete(id); reject(new Error('Нет ответа сервера.')); }, timeout);
       calls.set(id, { resolve, reject, timer }); bridge.postMessage({ type: 'guard-request', id, path, ...(body !== undefined ? { body } : {}) });
-    });
-    const response = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: 'Bearer ' + (token ?? ''), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(5000) });
+    }) as T;
+    const response = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: 'Bearer ' + (token ?? ''), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(path === '/api/telemetry' ? 60000 : 5000) });
     if (!response.ok) throw new Error('Запрос отклонён или решение устарело.');
     return response.json();
   }
+  let shownNonce: string | undefined;
+  let acknowledging: string | undefined;
+  function choiceInViewport() {
+    return ['allow', 'deny'].every(id => {
+      const { top, right, bottom, left, width, height } = button(id).getBoundingClientRect();
+      return width > 0 && height > 0 && bottom > 0 && right > 0 && top < innerHeight && left < innerWidth;
+    });
+  }
+  function reportShown() {
+    if (!pending || document.visibilityState !== 'visible' || element('buttons').hidden ||
+        button('allow').disabled || pending.nonce === shownNonce || pending.nonce === acknowledging ||
+        !choiceInViewport()) return;
+    const { action, nonce } = pending;
+    acknowledging = nonce;
+    void api('/api/decision-shown', { actionId: action.actionId, nonce }).then(() => {
+      if (pending?.nonce === nonce) shownNonce = nonce;
+    }).catch(() => {}).finally(() => { if (acknowledging === nonce) acknowledging = undefined; });
+  }
+  let checkingDisplay = false;
+  function checkDisplay() {
+    if (!pending || document.visibilityState !== 'visible' || pending.nonce === shownNonce ||
+        pending.nonce === acknowledging || checkingDisplay) return;
+    const nonce = pending.nonce;
+    checkingDisplay = true;
+    // Allow a rendered frame before acknowledging the visible controls.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      checkingDisplay = false;
+      if (pending?.nonce === nonce) reportShown();
+    }));
+  }
+  document.addEventListener('visibilitychange', checkDisplay);
+  window.addEventListener('scroll', checkDisplay, { capture: true, passive: true });
+  window.addEventListener('resize', checkDisplay);
+
+  function reportDetails(historyId?: number) {
+    if (historyId) void api('/api/details-opened', { historyId }).catch(() => {});
+  }
+
+  let telemetryStatus: TelemetryStatus | undefined;
+  let telemetryBusy = false;
+  const sessions = element('telemetry-sessions') as HTMLSelectElement;
+  const journal = element('telemetry-output');
+  const selectedIds = () => [...sessions.selectedOptions].map(option => option.value);
+  function renderTelemetry(state?: TelemetryStatus) {
+    telemetryStatus = state;
+    put('telemetry-status', state ? state.enabled ? 'Сбор включён' : 'Сбор выключен' : 'Состояние недоступно');
+    put('telemetry-directory', state?.directory ?? 'Папка недоступна');
+    put('telemetry-warning', state?.warnings.map(reason => ({
+      QUEUE_FULL: 'Очередь сбора переполнена. Часть событий пропущена.',
+      WRITE_FAILED: 'Не удалось записать журнал. Часть событий может отсутствовать.',
+    }[reason])).join(' ') ?? '');
+    button('telemetry-start').disabled = telemetryBusy || !state || state.enabled;
+    button('telemetry-stop').disabled = telemetryBusy || !state?.enabled;
+    button('telemetry-list').disabled = telemetryBusy || !state;
+    sessions.disabled = telemetryBusy || !state;
+    for (const id of ['read', 'export', 'clear']) {
+      button('telemetry-' + id).disabled = telemetryBusy || !state || selectedIds().length === 0;
+    }
+  }
+  function diagnosticsText(diagnostics: TelemetryReadResult['diagnostics']) {
+    const { malformedRows, incompleteTails, unsupportedVersions } = diagnostics;
+    return malformedRows || incompleteTails || unsupportedVersions
+      ? 'Пропущено строк: ' + malformedRows + ', неполных хвостов: ' + incompleteTails + ', неподдерживаемых версий: ' + unsupportedVersions + '.'
+      : '';
+  }
+  async function loadSessions() {
+    const selection = new Set(selectedIds());
+    const state = await api<TelemetryStatus & { sessionIds: string[] }>('/api/telemetry');
+    sessions.replaceChildren();
+    for (const id of state.sessionIds) {
+      const option = document.createElement('option');
+      option.value = id; option.textContent = id; option.selected = selection.has(id);
+      sessions.append(option);
+    }
+    renderTelemetry(state);
+  }
+  async function manageTelemetry(operation: 'start' | 'stop' | 'list' | 'read' | 'export' | 'clear') {
+    if (telemetryBusy || !telemetryStatus) return;
+    const sessionIds = selectedIds();
+    telemetryBusy = true; renderTelemetry(telemetryStatus); put('telemetry-message', '');
+    try {
+      if (operation === 'list') await loadSessions();
+      else if (operation === 'start' || operation === 'stop') {
+        const state = await api<TelemetryStatus>('/api/telemetry', operation === 'start' ? { operation, consent: true } : { operation });
+        renderTelemetry(state);
+        if (operation === 'start') await loadSessions();
+      } else if (operation === 'read') {
+        const { events, diagnostics } = await api<TelemetryReadResult>('/api/telemetry', { operation, sessionIds });
+        journal.textContent = events.map(event => JSON.stringify(event)).join('\n') || 'Событий пока нет.';
+        journal.hidden = false;
+        put('telemetry-message', diagnosticsText(diagnostics));
+      } else if (operation === 'clear') {
+        const state = await api<TelemetryStatus & { removed: string[] }>('/api/telemetry', { operation, sessionIds });
+        renderTelemetry(state);
+        journal.hidden = true; journal.textContent = '';
+        put('telemetry-message', 'Удалено журналов: ' + state.removed.length + '.');
+        await loadSessions();
+      } else {
+        const result = await api<{ csv?: string; saved?: boolean; diagnostics: TelemetryReadResult['diagnostics'] }>('/api/telemetry', { operation, sessionIds });
+        if (result.csv !== undefined) {
+          const url = URL.createObjectURL(new Blob([result.csv], { type: 'text/csv;charset=utf-8' }));
+          const link = document.createElement('a');
+          link.href = url; link.download = 'agent-guard-telemetry.csv'; link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+        put('telemetry-message', [result.saved === false ? 'Экспорт отменён.' : result.saved ? 'CSV сохранён.' : 'CSV подготовлен к скачиванию.', diagnosticsText(result.diagnostics)].filter(Boolean).join(' '));
+      }
+    } catch { put('telemetry-message', 'Операцию с журналом не удалось завершить. Проверьте подключение и доступ к папке.'); }
+    finally { telemetryBusy = false; renderTelemetry(telemetryStatus); }
+  }
+  const clearConfirmation = element('telemetry-clear-confirmation');
+  sessions.onchange = () => {
+    clearConfirmation.hidden = true;
+    journal.hidden = true; journal.textContent = ''; renderTelemetry(telemetryStatus);
+  };
+  for (const operation of ['start', 'stop', 'list', 'read', 'export'] as const) {
+    button('telemetry-' + operation).onclick = () => { void manageTelemetry(operation); };
+  }
+  button('telemetry-clear').onclick = () => { clearConfirmation.hidden = false; button('telemetry-clear-confirm').focus(); };
+  button('telemetry-clear-back').onclick = () => { clearConfirmation.hidden = true; button('telemetry-clear').focus(); };
+  button('telemetry-clear-confirm').onclick = () => { clearConfirmation.hidden = true; void manageTelemetry('clear'); };
+  element('telemetry').ontoggle = () => {
+    if ((element('telemetry') as HTMLDetailsElement).open) void manageTelemetry('list');
+    else clearConfirmation.hidden = true;
+  };
+
   function resultLabel(result: ExecutionResult): { text: string; tone: string } {
     if (result.status === 'completed') return result.exitCode === 0 ? { text: 'Выполнено', tone: 'success' } : { text: 'Команда завершилась с ошибкой', tone: 'error' };
     if (result.status === 'not_executed') {
@@ -92,6 +225,8 @@ function panelClient(mode: Mode) {
     }
     return result.status === 'unknown' ? { text: 'Результат неизвестен', tone: 'warning' } : { text: 'Ошибка исполнения', tone: 'error' };
   }
+  const technicalDetails = element('technical-details') as HTMLDetailsElement;
+  technicalDetails.ontoggle = () => { if (technicalDetails.open) reportDetails(latest?.historyVersion); };
   function renderResult(result?: ExecutionResult) {
     element('result-detail').hidden = !result;
     if (!result) { put('result-summary', 'Пока нет результатов'); return; }
@@ -106,7 +241,9 @@ function panelClient(mode: Mode) {
     put('technical', JSON.stringify(result, null, 2));
   }
   function render(state: UiState) {
+    if (state.historyVersion !== latest?.historyVersion || state.last?.actionId !== latest?.last?.actionId) technicalDetails.open = false;
     latest = state; put('error', ''); put('workspace', state.workspaceRoot);
+    renderTelemetry(state.telemetry);
     put('history-count', String(state.historyCount ?? 0));
     if (state.historyVersion !== historyVersion) {
       historyVersion = state.historyVersion ?? 0;
@@ -134,15 +271,16 @@ function panelClient(mode: Mode) {
   }
   async function refresh() {
     if (refreshing) return; refreshing = true;
-    try { render(await api('/api/state')); }
+    try { render(await api<UiState>('/api/state')); checkDisplay(); }
     catch {
+      renderTelemetry();
       pending = undefined; element('buttons').hidden = true; element('cancel').hidden = true;
       status('Сервер остановлен или недоступен', 'offline');
       put('error', latest?.last ? 'Последний полученный результат сохранён ниже.' : 'Связь потеряна. Подтверждённого результата пока нет; проверьте процесс сервера.');
     } finally { refreshing = false; }
   }
   async function decide(deny: boolean) {
-    if (!pending || sending) return; sending = true; button('allow').disabled = true; button('deny').disabled = true;
+    if (!pending || sending) return; reportShown(); sending = true; button('allow').disabled = true; button('deny').disabled = true;
     status(deny ? 'Передаём отказ…' : 'Передаём разрешение…', 'running');
     try { await api('/api/decision', { actionId: pending.action.actionId, nonce: pending.nonce, outcome: deny ? 'deny' : pending.explanation.status === 'available' ? 'allow_once' : 'allow_once_without_explanation' }); }
     catch { put('error', 'Решение не принято: обновите состояние и попробуйте снова.'); }
@@ -237,7 +375,11 @@ button:disabled { opacity: .5; cursor: wait; }
 #cancel { background: transparent; color: var(--muted); border-color: var(--border); margin-top: 12px; }
 #cancel:hover { color: var(--text); background: #FFFFFF06; }
 #error { color: var(--warning); line-height: 1.6; }
-#error:empty { display: none; }
+#error:empty, #telemetry-warning:empty, #telemetry-message:empty { display: none; }
+#telemetry-warning { color: var(--warning); }
+#telemetry-directory { overflow-wrap: anywhere; }
+#telemetry-sessions { display: block; width: 100%; margin: 8px 0; font: inherit; }
+#telemetry-output { max-height: 28rem; overflow: auto; }
 #status[data-tone=running] { color: var(--cyan); border-color: #00ADEE55; background: #00ADEE0D; }
 #status[data-tone=waiting] { color: #D8C3FF; border-color: #7B3FE488; background: #7B3FE41A; }
 #status[data-tone=warning], #status[data-tone=offline] { color: var(--warning); border-color: #F3C78144; }
@@ -259,5 +401,5 @@ footer { margin: 22px 2px 0; padding-top: 14px; border-top: 1px solid var(--bord
 [hidden] { display: none !important; }
 @media (max-width: 520px) { main { padding: 20px 14px; } header { gap: 16px; } section { padding: 18px 16px; } h1 { font-size: 23px; } #status { font-size: 11px; } pre { font-size: 12px; padding: 12px; } #command { font-size: 13px; } .eyebrow { font-size: 9px; } }
 @media (prefers-reduced-motion: reduce) { button { transition: none; } }
-</style></head><body><main><header><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 36" fill="none"><path d="M16 2 29 7v10c0 8-6 13-13 17C9 30 3 25 3 17V7L16 2Z" stroke="#7B3FE4" stroke-width="2"/><path d="m10 17 4 4 8-9" stroke="#42E3B4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span><div><small class="eyebrow">КОНТРОЛЬ ДЕЙСТВИЙ АГЕНТА</small><h1>Agent Guard</h1></div></div><span id="status" role="status" aria-live="polite">Подключение…</span><button id="settings">Настройки</button></header><p id="error" role="alert"></p><section id="action-section"><p class="section-label">ПРОВЕРКА КОМАНДЫ</p><small id="workspace"></small><h2 id="heading">Ожидание действия</h2><div id="action-content" hidden><p id="shell"></p><pre id="command"></pre><p id="cwd"></p><p id="risk-summary"></p><small id="analysis"></small><p id="paths"></p><h3>Объяснение</h3><div id="explanation"></div></div><div id="buttons" hidden><button id="deny">Отказать</button><button id="allow">Разрешить один раз</button></div><button id="cancel" hidden>Отменить попытку</button></section><section id="result-section"><h2 id="result-title">Последний результат</h2><p id="result-summary">Пока нет результатов</p><div id="result-detail" hidden><small id="result-id"></small><p id="result-message"></p><div id="stdout-wrap" hidden><h3>Вывод команды</h3><pre id="stdout"></pre></div><div id="stderr-wrap" hidden><h3>Сообщения об ошибках</h3><pre id="stderr"></pre></div><p id="truncated"></p><details><summary>Технические данные</summary><pre id="technical"></pre></details></div></section><section><details id="history"><summary>История сессии · <span id="history-count">0</span></summary><p><small>Последние 50 завершённых попыток. Исчезнет после завершения сервера.</small></p><div id="history-list"></div></details></section><footer>Каждое разрешение относится только к показанному действию и действует один раз.</footer></main><script nonce="${nonce}">(${panelClient.toString()})(${JSON.stringify(mode)});</script></body></html>`;
+</style></head><body><main><header><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 36" fill="none"><path d="M16 2 29 7v10c0 8-6 13-13 17C9 30 3 25 3 17V7L16 2Z" stroke="#7B3FE4" stroke-width="2"/><path d="m10 17 4 4 8-9" stroke="#42E3B4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span><div><small class="eyebrow">КОНТРОЛЬ ДЕЙСТВИЙ АГЕНТА</small><h1>Agent Guard</h1></div></div><span id="status" role="status" aria-live="polite">Подключение…</span><button id="settings">Настройки</button></header><p id="error" role="alert"></p><section id="action-section"><p class="section-label">ПРОВЕРКА КОМАНДЫ</p><small id="workspace"></small><h2 id="heading">Ожидание действия</h2><div id="action-content" hidden><p id="shell"></p><pre id="command"></pre><p id="cwd"></p><p id="risk-summary"></p><small id="analysis"></small><p id="paths"></p><h3>Объяснение</h3><div id="explanation"></div></div><div id="buttons" hidden><button id="deny">Отказать</button><button id="allow">Разрешить один раз</button></div><button id="cancel" hidden>Отменить попытку</button></section><section id="result-section"><h2 id="result-title">Последний результат</h2><p id="result-summary">Пока нет результатов</p><div id="result-detail" hidden><small id="result-id"></small><p id="result-message"></p><div id="stdout-wrap" hidden><h3>Вывод команды</h3><pre id="stdout"></pre></div><div id="stderr-wrap" hidden><h3>Сообщения об ошибках</h3><pre id="stderr"></pre></div><p id="truncated"></p><details id="technical-details"><summary>Технические данные</summary><pre id="technical"></pre></details></div></section><section><details id="history"><summary>История сессии · <span id="history-count">0</span></summary><p><small>Последние 50 завершённых попыток. Исчезнет после завершения сервера.</small></p><div id="history-list"></div></details></section><section><details id="telemetry"><summary>Локальный сбор телеметрии · <span id="telemetry-status" role="status">Состояние недоступно</span></summary><p>В журнал записываются случайные ID, время UTC, режим и профиль, коды правил, модели и результатов, варианты решения, подтверждённые показы и открытия, длительности, код выхода и доступные счётчики токенов. Команды, рабочие пути, объяснения, вывод и секреты в журнал не входят. Журналы и CSV хранятся локально.</p><p>Папка журнала <code id="telemetry-directory">Папка недоступна</code></p><button id="telemetry-start" disabled>Включить сбор</button> <button id="telemetry-stop" disabled>Остановить сбор</button><h3>Локальные журналы</h3><button id="telemetry-list" disabled>Обновить список</button><label for="telemetry-sessions">Выберите журналы</label><select id="telemetry-sessions" multiple size="4" disabled></select><button id="telemetry-read" disabled>Просмотреть</button> <button id="telemetry-export" disabled>Экспортировать CSV</button> <button id="telemetry-clear" disabled>Удалить выбранные</button><p><small>Ранее выгруженные копии сохранятся после очистки.</small></p><div id="telemetry-clear-confirmation" hidden><p>Удалить выбранные журналы? Сбор остановится, если выбран текущий журнал.</p><button id="telemetry-clear-confirm">Подтвердить удаление</button> <button id="telemetry-clear-back">Отмена</button></div><p id="telemetry-message" role="status"></p><pre id="telemetry-output" hidden></pre></details><p id="telemetry-warning" role="alert"></p></section><footer>Каждое разрешение относится только к показанному действию и действует один раз.</footer></main><script nonce="${nonce}">(${panelClient.toString()})(${JSON.stringify(mode)});</script></body></html>`;
 }

@@ -163,11 +163,14 @@ test('MCP B records a deny, concurrent BUSY, approval/recheck, and a real nonzer
     const starts = events.filter(event => event.eventType === 'attempt_started');
     const traces = starts.map(start => events.filter(event => 'attemptId' in event && event.attemptId === start.attemptId));
     assert.deepEqual(traces.map(trace => trace.map(event => event.eventType)), [
-      ['attempt_started', 'rules_checked', 'llm_finished', 'attempt_finished'],
+      ['attempt_started', 'rules_checked', 'llm_finished', 'decision_finished', 'attempt_finished'],
       ['attempt_started', 'attempt_finished'],
-      ['attempt_started', 'rules_checked', 'llm_finished', 'rules_checked', 'attempt_finished'],
+      ['attempt_started', 'rules_checked', 'llm_finished', 'decision_finished', 'rules_checked', 'attempt_finished'],
     ]);
     assert.equal(new Set(starts.map(event => event.attemptId)).size, 3);
+    const decisions = events.filter(event => event.eventType === 'decision_finished');
+    assert.deepEqual(decisions.map(event => event.userDecision), ['deny', 'allow_once']);
+    assert.ok(decisions.every(event => event.durationMs === undefined));
     const [deny, rejected, executed] = traces.map(trace => trace.find(event => event.eventType === 'attempt_finished'));
     assert.equal(deny?.reasonCode, 'DENIED');
     assert.equal(rejected?.reasonCode, 'BUSY');

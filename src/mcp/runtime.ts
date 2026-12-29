@@ -5,6 +5,7 @@ import { createLlmClient, environmentKeySource } from '../llm/index.js';
 import type { LlmDependencies } from '../llm/types.js';
 import { createApprovalBroker } from '../approval/broker.js';
 import { startApprovalHttp } from '../approval/http.js';
+import type { ExecutionDependencies } from '../execution/types.js';
 import { createExecutionService } from '../execution/service.js';
 import { createProcessExecutor } from '../execution/process.js';
 import { noPosixParsing, powerShellRule } from '../execution/powershell.js';
@@ -12,13 +13,18 @@ import { runtimeConfigSchema } from './config.js';
 import { settingsSchema, type SettingsStore } from './settings.js';
 import { createMcpServer } from './server.js';
 import { createTelemetryCollector, type TelemetryCollector } from '../telemetry/collector.js';
+import { createTelemetryStorage } from '../telemetry/storage.js';
+import { createTelemetryPanel } from '../telemetry/panel.js';
 
 export async function createRuntime(
   input: unknown,
   llmDependencies: LlmDependencies = {},
   store?: SettingsStore,
-  telemetry: TelemetryCollector = createTelemetryCollector(),
+  telemetry?: TelemetryCollector,
+  storage = createTelemetryStorage(),
 ) {
+  const collector = telemetry ?? createTelemetryCollector({ storage });
+  const telemetryPanel = createTelemetryPanel(collector, storage);
   const initial = runtimeConfigSchema.parse(input);
   const loaded = store?.load();
   let config = runtimeConfigSchema.parse({ ...initial, ...(loaded === undefined ? {} : settingsSchema.parse(loaded)) });
@@ -51,16 +57,24 @@ export async function createRuntime(
     const coreConfig = { workspaceRoot: candidate.workspaceRoot, mode: 'paranoid', policies: candidate.policies };
     const core = shell === 'windows-powershell' ? createCore(coreConfig, [powerShellRule], noPosixParsing) : createCore(coreConfig);
     const llm = createLlmClient(candidate.llm, { ...llmDependencies, resolveApiKey: source });
-    return { core, llm, dependencies: {
-      check: core.check, explain: llm.explain, explanationModel: llm.settings.model, approve: broker.request, shell,
+    const dependencies: ExecutionDependencies = {
+      check: core.check, explain: llm.explain, explanationModel: llm.settings.model,
+      approve: broker.request, shell,
       approvalTimeoutMs: candidate.approvalTimeoutMs,
       execute: createProcessExecutor({ shell, timeoutMs: candidate.commandTimeoutMs, outputLimitBytes: candidate.outputLimitBytes, redact }),
-    } };
+    };
+    return { core, llm, dependencies };
   };
-  const service = createExecutionService(components(config).dependencies, { collector: telemetry });
+  const service = createExecutionService(components(config).dependencies, { collector });
   const metadata = () => ({ configured, settings: { policies: config.policies, llm: config.llm },
     hasKey: config.llm.authMode === 'apiKey' && (config.llm.credentialRef?.startsWith('vscode:') ? !!keys.get(config.llm.credentialRef) : false) });
   const admin = async (path: string, input?: unknown) => {
+    if (path === '/api/telemetry') return telemetryPanel.request(input);
+    if (path === '/api/details-opened') {
+      const { historyId } = z.strictObject({ historyId: z.int().positive() }).parse(input);
+      service.detailsOpened(historyId);
+      return { ok: true };
+    }
     if (path === '/api/history') return safe(service.history());
     if (path === '/api/settings' && input === undefined) return metadata();
     if (path === '/api/key') {
@@ -103,13 +117,13 @@ export async function createRuntime(
     throw Error('Unsupported request');
   };
   const panel = await startApprovalHttp({ token, port: config.uiPort,
-    state: () => safe({ workspaceRoot: config.workspaceRoot, ...service.state(), pending: broker.state(), configured,
+    state: () => safe({ workspaceRoot: config.workspaceRoot, ...service.state(), pending: broker.state(), configured, telemetry: telemetryPanel.status(),
       ...(config.llm.credentialRef?.startsWith('vscode:') && !keys.has(config.llm.credentialRef) ? { credentialNeeded: config.llm.credentialRef } : {}) }),
-    decide: data => broker.submit(data.actionId, data.nonce, data.outcome), cancel: service.cancel, admin,
+    decide: data => broker.submit(data.actionId, data.nonce, data.outcome), cancel: service.cancel, shown: data => broker.shown(data.actionId, data.nonce), admin,
   });
   const server = createMcpServer(service, shell);
   let closing = false;
-  return { server, service, panel, shell, telemetry,
+  return { server, service, panel, shell, telemetry: collector,
     async close() {
       if (closing) return; closing = true;
       for (const pending of waiters.values()) for (const finish of pending) finish(undefined);
@@ -119,7 +133,7 @@ export async function createRuntime(
         await server.close();
         await panel.close();
       } finally {
-        await telemetry.close();
+        await collector.close();
       }
     },
   };

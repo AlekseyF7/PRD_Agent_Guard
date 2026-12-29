@@ -1,6 +1,10 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { TelemetryReadResult } from '../../../src/telemetry/export.js';
 import { approvalPage } from '../../../src/approval/page.js';
 import { panelRecordDirectory } from '../../../src/mcp/panel-record.js';
 import { discoverPanels, panelRequest, parseUiMessage, selectPanelRecord, type PanelRecord } from './connection.js';
@@ -43,10 +47,26 @@ export function activate(context: vscode.ExtensionContext) {
     panel.webview.onDidReceiveMessage(async input => {
       if (input && typeof input === 'object' && input.type === 'guard-settings' && Object.keys(input).length === 1) { void settings(); return; }
       const message = parseUiMessage(input);
-      if (!message || !selected) return;
+      if (!message) return;
       const currentPanel = panel;
       const target = selected;
-      try { const data = await panelRequest(target, message); if (selected?.url === target.url) await currentPanel?.webview.postMessage({ type: 'guard-response', id: message.id, ok: true, data }); }
+      try {
+        if (!target) throw Error('Panel is unavailable');
+        if (message.path === '/api/decision-shown' && !currentPanel?.visible) throw Error('Panel is hidden');
+        let data = await panelRequest(target, message);
+        if (selected?.url !== target.url) throw Error('Panel selection changed');
+        if (message.path === '/api/telemetry' && message.body?.operation === 'export') {
+          const { csv, diagnostics } = data as { csv: string; diagnostics: TelemetryReadResult['diagnostics'] };
+          const destination = await vscode.window.showSaveDialog({
+            defaultUri: vscode.Uri.file(join(homedir(), 'agent-guard-telemetry.csv')),
+            filters: { CSV: ['csv'] },
+          });
+          if (destination && destination.scheme !== 'file') throw Error('Local export required');
+          if (destination) await writeFile(destination.fsPath, csv, 'utf8');
+          data = { saved: destination !== undefined, diagnostics };
+        }
+        await currentPanel?.webview.postMessage({ type: 'guard-response', id: message.id, ok: true, data });
+      }
       catch { await currentPanel?.webview.postMessage({ type: 'guard-response', id: message.id, ok: false }); }
     }, undefined, context.subscriptions);
     panel.onDidDispose(() => {
