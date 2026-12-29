@@ -12,6 +12,6 @@ export function createMcpServer(service: ReturnType<typeof createExecutionServic
     const result = await service.run(input, extra.signal);
     return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], isError: result.status !== 'completed' || result.exitCode !== 0 };
   });
-  server.server.onclose = () => service.close();
+  server.server.onclose = () => { void service.close(); };
   return server;
 }

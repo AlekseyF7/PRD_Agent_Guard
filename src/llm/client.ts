@@ -5,7 +5,7 @@ import type { TransferCheck } from '../security/transfer.js';
 import { environmentKeySource } from './credentials.js';
 import { buildMessages } from './prompt.js';
 import { copyAction, correlationId, parseSettings } from './validation.js';
-import type { LlmDependencies, LlmErrorCode } from './types.js';
+import type { LlmDependencies, LlmErrorCode, LlmObservation } from './types.js';
 
 export const MAX_BODY_BYTES = 64 * 1024;
 const messages: Record<LlmErrorCode, string> = {
@@ -61,14 +61,22 @@ async function readBody(response: Response, signal: AbortSignal): Promise<string
   }
 }
 
-function explanationText(raw: string): string | undefined {
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function readExplanation(raw: string) {
   try {
     const body = JSON.parse(raw);
     const choice = body?.choices?.[0];
     const message = choice?.message;
     if (choice?.finish_reason !== 'stop' || message?.role !== 'assistant' || message?.refusal || message?.function_call || message?.tool_calls?.length) return;
     if (typeof message.content !== 'string' || !message.content.trim()) return;
-    return message.content.trim();
+    return {
+      text: message.content.trim(),
+      inputTokens: tokenCount(body?.usage?.prompt_tokens),
+      outputTokens: tokenCount(body?.usage?.completion_tokens),
+    };
   } catch { return; }
 }
 
@@ -79,7 +87,10 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
   const protectedLiterals = [...(dependencies.protectedLiterals ?? [])];
   const endpoint = `${settings.baseURL}/chat/completions`;
 
-  async function explain(inputAction: unknown): Promise<Explanation> {
+  async function explain(inputAction: unknown, observe?: (observation: LlmObservation) => void): Promise<Explanation> {
+    function report(observation: LlmObservation): void {
+      try { observe?.(observation); } catch { /* The observer cannot affect the explanation. */ }
+    }
     const action = copyAction(inputAction);
     if (!action) return unavailable(correlationId(inputAction), 'INVALID_ACTION');
     const actionId = action.actionId;
@@ -97,6 +108,10 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
       }, settings.timeoutMs);
     });
 
+    function blockTransfer(check: TransferCheck, channel: 'request' | 'response' = 'request'): Explanation {
+      report({ type: 'transfer_checked', channel: channel === 'request' ? 'llm_request' : 'llm_response', check });
+      return unavailable(actionId, 'SENSITIVE_DATA', check, channel);
+    }
     const perform = async (): Promise<Explanation> => {
       let key: string | undefined;
       if (settings.authMode === 'apiKey') {
@@ -109,14 +124,14 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
       const known = new Set(dependencies.knownSecrets?.());
       if (key) known.add(key);
       const protectedInput = checkUnmaskable(actionText, known, protectedLiterals);
-      if (protectedInput) return unavailable(actionId, 'SENSITIVE_DATA', protectedInput);
+      if (protectedInput) return blockTransfer(protectedInput);
       // Multiline commands and environment assignments can carry arbitrary payloads.
       const envAssignment = /^[A-Za-z_][A-Za-z0-9_]*=/;
       const hasEnvValues = parseCommand(action.command).segments.some(segment =>
         envAssignment.test(segment[0]!.value) ||
         (segment[0]!.value === 'env' && segment.some(token => envAssignment.test(token.value))));
       if (/[\r\n]|\$env:[\w]+\s*=/i.test(action.command) || hasEnvValues || referencesConfidentialFile(actionText)) {
-        return unavailable(actionId, 'SENSITIVE_DATA', withheld('UNVERIFIED_INPUT', 'INPUT'));
+        return blockTransfer(withheld('UNVERIFIED_INPUT', 'INPUT'));
       }
       const filter = createTransferFilter();
       const cwd = filter.label('PATH', action.cwd);
@@ -134,12 +149,13 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
       const body = JSON.stringify({ model: settings.model, messages, stream: false });
       const protectedBody = checkUnmaskable(body, known, protectedLiterals) ?? checkUnmaskable(settings.model, known, protectedLiterals);
       if ([settings.model, ...messages.map(message => message.content)].some(text => createTransferFilter().mask(text) !== text)) {
-        return unavailable(actionId, 'SENSITIVE_DATA', withheld('UNVERIFIED_INPUT', 'INPUT'));
+        return blockTransfer(withheld('UNVERIFIED_INPUT', 'INPUT'));
       }
-      if (protectedBody) return unavailable(actionId, 'SENSITIVE_DATA', protectedBody);
+      if (protectedBody) return blockTransfer(protectedBody);
       if (Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES) return unavailable(actionId, 'REQUEST_TOO_LARGE');
       try {
         signal.throwIfAborted();
+        report({ type: 'transfer_checked', channel: 'llm_request', check: requestCheck });
         const response = await fetchApi(endpoint, {
           method: 'POST', redirect: 'manual', credentials: 'omit', signal,
           headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
@@ -158,14 +174,19 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
         signal.throwIfAborted();
         // A provider must not be able to echo the known credential into logs/results.
         const protectedRaw = checkUnmaskable(raw, known, protectedLiterals);
-        if (protectedRaw) return unavailable(actionId, 'SENSITIVE_DATA', protectedRaw, 'response');
-        const text = explanationText(raw);
-        if (!text) return unavailable(actionId, 'INVALID_RESPONSE', requestCheck);
+        if (protectedRaw) return blockTransfer(protectedRaw, 'response');
+        const explanation = readExplanation(raw);
+        if (!explanation) return unavailable(actionId, 'INVALID_RESPONSE', requestCheck);
+        const { text, inputTokens, outputTokens } = explanation;
+        if (inputTokens !== undefined || outputTokens !== undefined) report({ type: 'usage', inputTokens, outputTokens });
         const protectedText = checkUnmaskable(text, known, protectedLiterals);
-        if (protectedText) return unavailable(actionId, 'SENSITIVE_DATA', protectedText, 'response');
+        if (protectedText) return blockTransfer(protectedText, 'response');
         const responseFilter = createTransferFilter();
-        return Object.freeze({ actionId, status: 'available', text: responseFilter.mask(text),
-          dataProtection: { request: requestCheck, response: responseFilter.result() } });
+        const safeText = responseFilter.mask(text);
+        const responseCheck = responseFilter.result();
+        report({ type: 'transfer_checked', channel: 'llm_response', check: responseCheck });
+        return Object.freeze({ actionId, status: 'available', text: safeText,
+          dataProtection: { request: requestCheck, response: responseCheck } });
       } catch (error) {
         return unavailable(actionId, signal.aborted ? 'TIMEOUT' : error instanceof BodyTooLarge ? 'RESPONSE_TOO_LARGE'
           : error instanceof InvalidBody ? 'INVALID_RESPONSE' : 'NETWORK_ERROR', requestCheck);

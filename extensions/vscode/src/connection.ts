@@ -53,25 +53,37 @@ export function parseUiMessage(input: unknown): UiMessage | undefined {
   const value = input as Record<string, unknown>;
   if (value.type !== 'guard-request' || !Number.isSafeInteger(value.id) || Number(value.id) <= 0) return;
   if (Object.keys(value).some(key => !['type', 'id', 'path', 'body'].includes(key))) return;
-  if (['/api/state', '/api/history'].includes(String(value.path)) && !('body' in value)) return value as unknown as UiMessage;
+  if (typeof value.path !== 'string') return;
+  if (['/api/state', '/api/history', '/api/telemetry'].includes(value.path) && !('body' in value)) return value as unknown as UiMessage;
   const body = value.body;
   if (!body || typeof body !== 'object' || Array.isArray(body)) return;
   if (value.path === '/api/cancel' && Object.keys(body).length === 0) return value as unknown as UiMessage;
+  const data = body as Record<string, unknown>;
+  const fields = Object.keys(data).sort().join(',');
+  if (value.path === '/api/decision-shown' && fields === 'actionId,nonce' && typeof data.actionId === 'string' && typeof data.nonce === 'string') return value as unknown as UiMessage;
+  if (value.path === '/api/details-opened' && fields === 'historyId' && Number.isSafeInteger(data.historyId) && Number(data.historyId) > 0) return value as unknown as UiMessage;
+  if (value.path === '/api/telemetry') {
+    if (fields === 'operation' && data.operation === 'stop') return value as unknown as UiMessage;
+    if (fields === 'consent,operation' && data.operation === 'start' && data.consent === true) return value as unknown as UiMessage;
+    if (fields === 'operation,sessionIds' && typeof data.operation === 'string' && ['read', 'export', 'clear'].includes(data.operation) &&
+        Array.isArray(data.sessionIds) && data.sessionIds.length > 0 &&
+        data.sessionIds.every(id => typeof id === 'string')) return value as unknown as UiMessage;
+  }
   if (value.path === '/api/decision') {
-    const data = body as Record<string, unknown>;
-    if (Object.keys(data).sort().join(',') === 'actionId,nonce,outcome' && typeof data.actionId === 'string' && typeof data.nonce === 'string' && ['deny', 'allow_once', 'allow_once_without_explanation'].includes(data.outcome as string)) return value as unknown as UiMessage;
+    if (fields === 'actionId,nonce,outcome' && typeof data.actionId === 'string' && typeof data.nonce === 'string' && ['deny', 'allow_once', 'allow_once_without_explanation'].includes(data.outcome as string)) return value as unknown as UiMessage;
   }
   return;
 }
 // The secret stays here, in extension host. The Webview never sees URL or token.
 export async function panelRequest(record: PanelRecord, message: UiMessage, fetchApi: typeof fetch = globalThis.fetch): Promise<unknown> {
   const checked = parsePanelRecord(record); if (!checked || !parseUiMessage(message)) throw Error('Invalid bridge request');
-  return hostRequest(checked, message.path, message.body, 3000, fetchApi);
+  const timeout = message.path === '/api/telemetry' ? 60000 : 3000;
+  return hostRequest(checked, message.path, message.body, timeout, fetchApi);
 }
-// Administrative calls originate only from extension host, never from Webview messages.
+// Settings and credentials originate in the host. Webview routes are checked separately.
 export async function hostRequest(record: PanelRecord, path: string, body?: Record<string, unknown>, timeoutMs = 3000, fetchApi: typeof fetch = globalThis.fetch): Promise<unknown> {
   const checked = parsePanelRecord(record);
-  if (!checked || !['/api/state', '/api/history', '/api/decision', '/api/cancel', '/api/settings', '/api/key', '/api/connection-check'].includes(path)) throw Error('Invalid host request');
+  if (!checked || !['/api/state', '/api/history', '/api/decision', '/api/decision-shown', '/api/details-opened', '/api/telemetry', '/api/cancel', '/api/settings', '/api/key', '/api/connection-check'].includes(path)) throw Error('Invalid host request');
   const url = new URL(checked.url); const token = url.hash.slice('#token='.length);
   const response = await fetchApi(`${url.origin}${path}`, {
     method: body === undefined ? 'GET' : 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(timeoutMs),
