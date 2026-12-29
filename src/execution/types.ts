@@ -1,4 +1,6 @@
 import type { Action, CheckResult, Explanation, UserDecision } from '../core/types.js';
+import type { LlmObservation } from '../llm/types.js';
+import type { AttemptTelemetry } from '../telemetry/attempt.js';
 export type ShellProfile = 'posix-sh' | 'windows-powershell';
 export interface ProcessResult {
   readonly status: 'completed' | 'execution_error' | 'unknown';
@@ -14,8 +16,9 @@ export type ExecutionResult = (ProcessResult & { readonly actionId: string }) |
 export interface ApprovalRequest { readonly action: Action; readonly explanation: Explanation; readonly shell: ShellProfile }
 export interface ExecutionDependencies {
   readonly check: (input: unknown) => CheckResult;
-  readonly explain: (action: Action) => Promise<Explanation>;
-  readonly approve: (request: ApprovalRequest, signal: AbortSignal) => Promise<UserDecision>;
+  readonly explain: (action: Action, observe?: (observation: LlmObservation) => void) => Promise<Explanation>;
+  readonly explanationModel?: string;
+  readonly approve: (request: ApprovalRequest, signal: AbortSignal, telemetry?: AttemptTelemetry) => Promise<UserDecision>;
   readonly execute: (action: Action, signal: AbortSignal) => Promise<ProcessResult>;
   readonly shell: ShellProfile;
   readonly approvalTimeoutMs: number;

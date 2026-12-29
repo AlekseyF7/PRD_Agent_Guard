@@ -122,6 +122,10 @@ export function createTelemetryCollector({
   }
 
   return {
+    activeSessionId(mode: TelemetrySession['mode']): string | undefined {
+      return session?.mode === mode ? session.sessionId : undefined;
+    },
+
     getStatus() {
       const activeWarnings = new Set(warnings);
       if (queuedOverflows > 0) activeWarnings.add('QUEUE_FULL');

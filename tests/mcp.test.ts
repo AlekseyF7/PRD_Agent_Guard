@@ -9,6 +9,10 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createRuntime } from '../src/mcp/runtime.js';
+import { createTelemetryCollector } from '../src/telemetry/collector.js';
+import { exportTelemetryCsv } from '../src/telemetry/export.js';
+import type { TelemetryEvent } from '../src/telemetry/schema.js';
+import { createTelemetryStorage } from '../src/telemetry/storage.js';
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'guard-mcp-')));
 const workspace = join(sandbox, 'workspace'); mkdirSync(workspace);
@@ -116,3 +120,121 @@ test('known panel secret is redacted from an approved process result', async () 
     assert.ok(JSON.stringify(result).includes('[REDACTED]'));
   } finally { await runtime.close(); }
 });
+
+const t4Session = { mode: 'B', client: 'unknown', source: 'guard' } as const;
+
+test('MCP B records a deny, concurrent BUSY, approval/recheck, and a real nonzero result with no text in JSONL or CSV', { timeout: 10000 }, async () => {
+  const privateMarker = 'SYNTH_T4_PRIVATE_MCP_MARKER';
+  const directory = join(sandbox, 't4-journal');
+  const storage = createTelemetryStorage(directory);
+  const telemetry = createTelemetryCollector({ storage });
+  const sessionId = telemetry.start(t4Session);
+  assert.ok(sessionId);
+  const runtime = await createRuntime(config, { fetch: async () => Response.json({
+    choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: privateMarker } }],
+    usage: { prompt_tokens: 0, completion_tokens: 12 },
+  }) }, undefined, telemetry);
+  const client = await linked(runtime);
+  function call(command: string) {
+    return client.callTool({ name: 'guard_execute_command', arguments: { command, cwd: workspace } });
+  }
+  try {
+    const denied = call('echo ' + privateMarker);
+    const first = await untilPending(runtime.panel.url);
+    const busy = await call('echo ' + privateMarker);
+    assert.equal(busy.isError, true);
+    assert.match(JSON.stringify(busy), /BUSY/);
+    assert.equal(runtime.service.state().historyCount, 0);
+
+    assert.equal((await decide(runtime.panel.url, first, 'deny')).status, 200);
+    assert.equal((await denied).isError, true);
+    const command = process.platform === 'win32' ? "Write-Output '" + privateMarker + "'; exit 7" : "printf '" + privateMarker + "'; exit 7";
+    const allowed = call(command);
+    assert.equal((await decide(runtime.panel.url, await untilPending(runtime.panel.url), 'allow_once')).status, 200);
+    const result = await allowed;
+    assert.equal(result.isError, true);
+    assert.match(JSON.stringify(result), /exitCode[^0-9]+7/);
+    assert.match(JSON.stringify(result), new RegExp(privateMarker));
+    await telemetry.stop();
+
+    const journal = readFileSync(join(directory, sessionId + '.jsonl'), 'utf8');
+    const { events, diagnostics } = await storage.readSessions([sessionId]);
+    assert.deepEqual(diagnostics, { malformedRows: 0, incompleteTails: 0, unsupportedVersions: 0 });
+    const starts = events.filter(event => event.eventType === 'attempt_started');
+    const traces = starts.map(start => events.filter(event => 'attemptId' in event && event.attemptId === start.attemptId));
+    assert.deepEqual(traces.map(trace => trace.map(event => event.eventType)), [
+      ['attempt_started', 'rules_checked', 'llm_finished', 'attempt_finished'],
+      ['attempt_started', 'attempt_finished'],
+      ['attempt_started', 'rules_checked', 'llm_finished', 'rules_checked', 'attempt_finished'],
+    ]);
+    assert.equal(new Set(starts.map(event => event.attemptId)).size, 3);
+    const [deny, rejected, executed] = traces.map(trace => trace.find(event => event.eventType === 'attempt_finished'));
+    assert.equal(deny?.reasonCode, 'DENIED');
+    assert.equal(rejected?.reasonCode, 'BUSY');
+    assert.equal(rejected.checkMs, undefined);
+    assert.equal(rejected.durationMs, undefined);
+    assert.equal(executed?.executionStatus, 'completed');
+    assert.equal(executed.exitCode, 7);
+    assert.ok(executed.durationMs !== undefined);
+    for (const event of events.filter(event => event.eventType === 'llm_finished')) {
+      assert.equal(event.modelCode, 'unknown');
+      assert.equal(event.inputTokens, 0);
+      assert.equal(event.outputTokens, 12);
+    }
+    const { csv } = await exportTelemetryCsv(storage, [sessionId]);
+    for (const secret of [privateMarker, workspace, config.llm.baseURL, config.llm.model, first.action.actionId]) {
+      assert.ok(!journal.includes(secret));
+      assert.ok(!csv.includes(secret));
+    }
+  } finally { await client.close(); await runtime.close(); }
+});
+
+for (const scenario of ['request key', 'response key', 'timeout', 'HTTP error'] as const) {
+  test('MCP B records only observed LLM metadata for ' + scenario, { timeout: 10000 }, async () => {
+    const rows: TelemetryEvent[] = [];
+    const key = 'SYNTH_T4_PRIVATE_API_KEY';
+    let sends = 0;
+    const telemetry = createTelemetryCollector({ storage: { async append(row) { rows.push(row); } } });
+    assert.ok(telemetry.start(t4Session));
+    const runtime = await createRuntime({
+      ...config, llm: { ...config.llm, authMode: 'apiKey', credentialRef: 'T4_TEST_KEY',
+        model: 'gpt-oss-20b', timeoutMs: scenario === 'timeout' ? 100 : 1000 },
+    }, {
+      resolveApiKey: () => key,
+      fetch: async () => {
+        sends++;
+        if (scenario === 'timeout') return new Promise<Response>(() => {});
+        if (scenario === 'HTTP error') return new Response(key, { status: 500 });
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: key } }] });
+      },
+    }, undefined, telemetry);
+    const client = await linked(runtime);
+    try {
+      const result = client.callTool({ name: 'guard_execute_command',
+        arguments: { command: scenario === 'request key' ? 'echo ' + key : 'echo synthetic', cwd: workspace } });
+      const pending = await untilPending(runtime.panel.url);
+      assert.equal(pending.explanation.status, 'unavailable');
+      const allowDegraded = scenario === 'HTTP error';
+      assert.equal((await decide(runtime.panel.url, pending, allowDegraded ? 'allow_once_without_explanation' : 'deny')).status, 200);
+      assert.equal((await result).isError, !allowDegraded);
+      await telemetry.stop();
+      const transfers = rows.filter(row => row.eventType === 'transfer_checked');
+      if (scenario === 'request key' || scenario === 'response key') {
+        assert.deepEqual(transfers.map(({ channel, transferDecision, dataClasses, reasonCode }) =>
+          ({ channel, transferDecision, dataClasses, reasonCode })), [{
+          channel: scenario === 'request key' ? 'llm_request' : 'llm_response',
+          transferDecision: 'withheld', dataClasses: ['credentials'], reasonCode: 'SENSITIVE_DATA',
+        }]);
+      } else {
+        assert.equal(transfers.length, 0);
+      }
+      assert.equal(sends, scenario === 'request key' ? 0 : 1);
+      const event = rows.find(row => row.eventType === 'llm_finished');
+      assert.equal(event?.outcome, scenario === 'timeout' ? 'timeout' : 'error');
+      assert.equal(event.reasonCode, scenario === 'timeout' ? 'TIMEOUT' : scenario === 'HTTP error' ? 'SERVER_ERROR' : 'SENSITIVE_DATA');
+      assert.equal(event.modelCode, 'gpt-oss-20b');
+      assert.ok(event.durationMs !== undefined && event.durationMs >= 0);
+      assert.ok(!JSON.stringify(rows).includes(key));
+    } finally { await client.close(); await runtime.close(); }
+  });
+}

@@ -11,8 +11,14 @@ import { noPosixParsing, powerShellRule } from '../execution/powershell.js';
 import { runtimeConfigSchema } from './config.js';
 import { settingsSchema, type SettingsStore } from './settings.js';
 import { createMcpServer } from './server.js';
+import { createTelemetryCollector, type TelemetryCollector } from '../telemetry/collector.js';
 
-export async function createRuntime(input: unknown, llmDependencies: LlmDependencies = {}, store?: SettingsStore) {
+export async function createRuntime(
+  input: unknown,
+  llmDependencies: LlmDependencies = {},
+  store?: SettingsStore,
+  telemetry: TelemetryCollector = createTelemetryCollector(),
+) {
   const initial = runtimeConfigSchema.parse(input);
   const loaded = store?.load();
   let config = runtimeConfigSchema.parse({ ...initial, ...(loaded === undefined ? {} : settingsSchema.parse(loaded)) });
@@ -46,12 +52,12 @@ export async function createRuntime(input: unknown, llmDependencies: LlmDependen
     const core = shell === 'windows-powershell' ? createCore(coreConfig, [powerShellRule], noPosixParsing) : createCore(coreConfig);
     const llm = createLlmClient(candidate.llm, { ...llmDependencies, resolveApiKey: source });
     return { core, llm, dependencies: {
-      check: core.check, explain: llm.explain, approve: broker.request, shell,
+      check: core.check, explain: llm.explain, explanationModel: llm.settings.model, approve: broker.request, shell,
       approvalTimeoutMs: candidate.approvalTimeoutMs,
       execute: createProcessExecutor({ shell, timeoutMs: candidate.commandTimeoutMs, outputLimitBytes: candidate.outputLimitBytes, redact }),
     } };
   };
-  const service = createExecutionService(components(config).dependencies);
+  const service = createExecutionService(components(config).dependencies, { collector: telemetry });
   const metadata = () => ({ configured, settings: { policies: config.policies, llm: config.llm },
     hasKey: config.llm.authMode === 'apiKey' && (config.llm.credentialRef?.startsWith('vscode:') ? !!keys.get(config.llm.credentialRef) : false) });
   const admin = async (path: string, input?: unknown) => {
@@ -103,11 +109,18 @@ export async function createRuntime(input: unknown, llmDependencies: LlmDependen
   });
   const server = createMcpServer(service, shell);
   let closing = false;
-  return { server, service, panel, shell,
+  return { server, service, panel, shell, telemetry,
     async close() {
       if (closing) return; closing = true;
       for (const pending of waiters.values()) for (const finish of pending) finish(undefined);
-      keys.clear(); service.close(); await server.close(); await panel.close();
+      keys.clear();
+      try {
+        await service.close();
+        await server.close();
+        await panel.close();
+      } finally {
+        await telemetry.close();
+      }
     },
   };
 }

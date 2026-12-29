@@ -10,6 +10,8 @@ import { createProcessExecutor, commandEnvironment, shellCommand } from '../src/
 import { createApprovalBroker } from '../src/approval/broker.js';
 import { noPosixParsing, parsePowerShell, powerShellRule } from '../src/execution/powershell.js';
 import type { ExecutionDependencies, ProcessResult } from '../src/execution/types.js';
+import { createTelemetryCollector } from '../src/telemetry/collector.js';
+import type { TelemetryEvent } from '../src/telemetry/schema.js';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'guard-execution-')));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -66,9 +68,17 @@ test('approval timeout and external disconnect never invoke executor', async () 
 });
 test('changed files after explanation invalidate approval', async () => {
   writeFileSync(join(root, 'sample.txt'), 'before'); let launches = 0;
-  const instance = createExecutionService(dependencies({ approve: async ({ action }) => { writeFileSync(join(root, 'sample.txt'), 'changed longer content'); return { actionId: action.actionId, outcome: 'allow_once' }; }, execute: async () => { launches++; return success; } }));
+  const events: TelemetryEvent[] = [];
+  const collector = createTelemetryCollector({ storage: { async append(event) { events.push(event); } } });
+  assert.ok(collector.start({ mode: 'B', client: 'unknown', source: 'guard' }));
+  const instance = createExecutionService(dependencies({ approve: async ({ action }) => { writeFileSync(join(root, 'sample.txt'), 'changed longer content'); return { actionId: action.actionId, outcome: 'allow_once' }; }, execute: async () => { launches++; return success; } }), { collector });
   const result = await instance.run(request('rm -- sample.txt'));
   assert.ok(result.status === 'not_executed' && result.code === 'STALE_ACTION'); assert.equal(launches, 0);
+  await collector.stop();
+  assert.deepEqual(events.filter(event => event.eventType === 'rules_checked').map(event => event.phase), ['initial', 'recheck']);
+  const finished = events.find(event => event.eventType === 'attempt_finished');
+  assert.equal(finished?.reasonCode, 'STALE_ACTION');
+  assert.equal(finished.durationMs, undefined);
 });
 test('configuration replacement cancels an old decision', async () => {
   const broker = createApprovalBroker(); const instance = createExecutionService(dependencies({ approve: broker.request }));
@@ -154,4 +164,161 @@ test('missing execution cwd gives a safe spawn error', async () => {
   const execute = createProcessExecutor({ shell: profile, timeoutMs: 1000, outputLimitBytes: 64 });
   const result = await execute({ ...snapshot('echo synthetic'), cwd: join(root, 'missing-directory') }, new AbortController().signal);
   assert.equal(result.status, 'execution_error'); assert.equal(result.code, 'SPAWN_ERROR');
+});
+
+const telemetrySession = { mode: 'B', client: 'unknown', source: 'guard' } as const;
+
+test('telemetry times automatic check, recheck, and executor separately and passes private correlation to approval', async () => {
+  const events: TelemetryEvent[] = [];
+  let timestamp = Date.UTC(2026, 11, 29);
+  let monotonic = 0;
+  let checks = 0;
+  const collector = createTelemetryCollector({
+    now: () => new Date(timestamp--),
+    storage: { async append(event) { events.push(event); } },
+  });
+  const sessionId = collector.start(telemetrySession);
+  let approvalAttemptId: string | undefined;
+  const instance = createExecutionService(dependencies({
+    check(input) {
+      monotonic += ++checks === 1 ? 2 : 5;
+      return core.check(input);
+    },
+    explain: async action => {
+      monotonic += 7;
+      return explain(action);
+    },
+    approve: async (approval, signal, telemetry) => {
+      assert.equal(telemetry?.sessionId, sessionId);
+      assert.equal('telemetry' in approval, false);
+      approvalAttemptId = telemetry?.attemptId;
+      monotonic += 1000;
+      return approve(approval, signal);
+    },
+    execute: async () => { monotonic += 13; return { ...success, exitCode: 7 }; },
+  }), { collector, monotonicNow: () => monotonic });
+
+  const result = await instance.run(request());
+  await collector.stop();
+  assert.equal(result.status, 'completed');
+  assert.ok(approvalAttemptId);
+  assert.notEqual(result.actionId, approvalAttemptId);
+  const related = events.filter(event => 'attemptId' in event);
+  assert.ok(related.every(event => event.attemptId === approvalAttemptId));
+  assert.deepEqual(related.map(event => event.eventType),
+    ['attempt_started', 'rules_checked', 'llm_finished', 'rules_checked', 'attempt_finished']);
+  assert.deepEqual(related.filter(event => event.eventType === 'rules_checked').map(({ phase, durationMs }) => [phase, durationMs]),
+    [['initial', 2], ['recheck', 5]]);
+  assert.equal(related.find(event => event.eventType === 'llm_finished')?.durationMs, 7);
+  const finished = related.find(event => event.eventType === 'attempt_finished');
+  assert.equal(finished?.checkMs, 9);
+  assert.equal(finished?.durationMs, 13);
+  assert.equal(finished?.exitCode, 7);
+  assert.ok(related[0]!.timestamp > finished!.timestamp);
+});
+
+test('policy block and invalid input omit later stages, while failed recheck and executor retain actual progress', async () => {
+  const events: TelemetryEvent[] = [];
+  const collector = createTelemetryCollector({ storage: { async append(event) { events.push(event); } } });
+  assert.ok(collector.start(telemetrySession));
+  const blockingCore = createCore({ workspaceRoot: root, mode: 'paranoid', policies: { ...DEFAULT_POLICIES, file_delete: 'block' } });
+  const instance = createExecutionService(dependencies({ check: blockingCore.check }), { collector });
+  assert.equal((await instance.run(null)).code, 'INVALID_REQUEST');
+  assert.equal((await instance.run(request('rm -- synthetic-t4.txt'))).code, 'POLICY_BLOCK');
+
+  let checks = 0;
+  instance.replace(dependencies({
+    check(input) {
+      checks++;
+      if (checks === 2) throw Error('SYNTH_T4_PRIVATE_RULE_FAILURE');
+      return core.check(input);
+    },
+  }));
+  assert.equal((await instance.run(request())).code, 'CHECK_FAILED');
+  instance.replace(dependencies({ execute: async () => { throw Error('SYNTH_T4_PRIVATE_EXECUTOR_FAILURE'); } }));
+  assert.equal((await instance.run(request())).code, 'RESULT_UNKNOWN');
+  await collector.stop();
+  const starts = events.filter(event => event.eventType === 'attempt_started');
+  const traces = starts.map(start => events.filter(event => 'attemptId' in event && event.attemptId === start.attemptId));
+  assert.equal(traces.length, 4);
+  for (const trace of traces.slice(0, 2)) {
+    assert.deepEqual(trace.map(event => event.eventType), ['attempt_started', 'rules_checked', 'attempt_finished']);
+    assert.equal(trace.find(event => event.eventType === 'attempt_finished')?.durationMs, undefined);
+  }
+  assert.deepEqual(traces[1]!.find(event => event.eventType === 'rules_checked')?.ruleIds, ['shell.rm']);
+  const recheck = traces[2]!.find(event => event.eventType === 'rules_checked' && event.phase === 'recheck');
+  assert.ok(recheck?.eventType === 'rules_checked');
+  assert.equal(recheck.policyDecision, 'unknown');
+  assert.equal(recheck.reasonCode, 'CHECK_FAILED');
+  const execution = traces[3]!.find(event => event.eventType === 'attempt_finished');
+  assert.equal(execution?.executionStatus, 'unknown');
+  assert.ok(execution.durationMs !== undefined);
+  assert.equal(execution.exitCode, undefined);
+  assert.doesNotMatch(JSON.stringify(events), /SYNTH_T4_PRIVATE/);
+});
+
+test('stopping collection mid-attempt prevents an old result from being recorded in a new session', async () => {
+  const events: TelemetryEvent[] = [];
+  const collector = createTelemetryCollector({ storage: { async append(event) { events.push(event); } } });
+  const first = collector.start(telemetrySession);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const instance = createExecutionService(dependencies({ explain: async action => { await gate; return explain(action); } }), { collector });
+  const pending = instance.run(request());
+  await collector.stop();
+  const next = collector.start(telemetrySession);
+  assert.ok(next && next !== first);
+  release();
+  assert.equal((await pending).status, 'completed');
+  await collector.stop();
+  assert.deepEqual(events.filter(event => event.sessionId === first).map(event => event.eventType),
+    ['session_started', 'attempt_started', 'rules_checked']);
+  assert.deepEqual(events.filter(event => event.sessionId === next).map(event => event.eventType), ['session_started']);
+});
+
+test('disabled and stalled/failing storage never delays approval or changes the result', { timeout: 5000 }, async () => {
+  let writes = 0;
+  let executions = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const collector = createTelemetryCollector({ storage: { async append() {
+    writes++;
+    await gate;
+    throw Error('SYNTH_T4_PRIVATE_DISK_ERROR');
+  } } });
+  const instance = createExecutionService(dependencies({
+    execute: async () => { executions++; return success; },
+  }), { collector });
+  assert.equal((await instance.run(request())).status, 'completed');
+  assert.equal(writes, 0);
+  assert.ok(collector.start(telemetrySession));
+  assert.equal((await instance.run(request())).status, 'completed');
+  assert.equal(writes, 1);
+  assert.equal(executions, 2);
+  release();
+  await collector.stop();
+  assert.deepEqual(collector.getStatus(), { enabled: false, warnings: ['WRITE_FAILED'] });
+});
+
+test('closing a pending explanation records cancellation once and ignores late observations', async () => {
+  const events: TelemetryEvent[] = [];
+  const collector = createTelemetryCollector({ storage: { async append(event) { events.push(event); } } });
+  assert.ok(collector.start(telemetrySession));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const instance = createExecutionService(dependencies({
+    explain: async (action, observe) => {
+      await gate;
+      observe?.({ type: 'transfer_withheld', channel: 'llm_response' });
+      return explain(action);
+    },
+  }), { collector });
+  const pending = instance.run(request());
+  await instance.close();
+  assert.equal((await pending).code, 'CANCELLED');
+  release();
+  await pause();
+  await collector.close();
+  assert.deepEqual(events.map(event => event.eventType), ['session_started', 'attempt_started', 'rules_checked', 'attempt_finished']);
+  assert.equal(events.find(event => event.eventType === 'attempt_finished')?.reasonCode, 'CANCELLED');
 });

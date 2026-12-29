@@ -29,7 +29,7 @@ const count = z.int().nonnegative();
 const operation = z.enum(['execute_command', 'unknown'] satisfies (Action['operation'] | 'unknown')[]);
 const analysis = z.enum(['recognized', 'partial', 'unknown'] satisfies Analysis[]);
 const policyDecision = z.enum(['allow', 'ask', 'block', 'unknown'] satisfies (Decision | 'unknown')[]);
-const ruleId = z.enum([
+export const telemetryRuleIdSchema = z.enum([
   'shell.rm', 'git.reset-hard', 'git.clean-force', 'git.push-force',
   'path.outside-cwd', 'path.outside-target', 'unknown',
 ]);
@@ -44,6 +44,13 @@ const llmReasons = [
   'NETWORK_ERROR', 'AUTH_ERROR', 'RATE_LIMIT', 'SERVER_ERROR', 'HTTP_ERROR', 'INVALID_RESPONSE',
   'REQUEST_TOO_LARGE', 'RESPONSE_TOO_LARGE', 'SENSITIVE_DATA',
 ] as const satisfies readonly LlmErrorCode[];
+export const telemetryLlmReasonSchema = z.enum([...llmReasons, 'EXPLANATION_ERROR', 'unknown']);
+export const telemetryModelSchema = z.enum(['gpt-oss-20b', 'unknown']);
+export const telemetryAttemptReasonSchema = z.enum([
+  ...checkReasons, ...processReasons, 'BUSY', 'CLOSED', 'ACTION_MISMATCH',
+  'INVALID_EXPLANATION', 'NO_ANSWER', 'APPROVAL_ERROR', 'DENIED', 'NO_APPROVAL',
+  'STALE_ACTION', 'unknown',
+]);
 const choices = z.enum([
   'allow_once', 'allow_once_without_explanation', 'deny', 'allow_always',
 ] satisfies (UserDecision['outcome'] | 'allow_always')[]);
@@ -84,7 +91,7 @@ const events = z.discriminatedUnion('eventType', [
   z.strictObject({
     ...attemptFields, eventType: z.literal('rules_checked'),
     phase: z.enum(['initial', 'recheck']), policyDecision, analysis: analysis.optional(),
-    ruleIds: z.array(ruleId).optional(), durationMs: duration.optional(),
+    ruleIds: z.array(telemetryRuleIdSchema).optional(), durationMs: duration.optional(),
     reasonCode: z.enum([...checkReasons, 'unknown']).optional(),
   }),
   z.strictObject({
@@ -100,8 +107,8 @@ const events = z.discriminatedUnion('eventType', [
     ...attemptFields, eventType: z.literal('llm_finished'),
     outcome: z.enum(['available', 'error', 'timeout', 'unknown']),
     durationMs: duration.optional(),
-    reasonCode: z.enum([...llmReasons, 'EXPLANATION_ERROR', 'unknown']).optional(),
-    modelCode: z.enum(['gpt-oss-20b', 'unknown']).optional(),
+    reasonCode: telemetryLlmReasonSchema.optional(),
+    modelCode: telemetryModelSchema.optional(),
     inputTokens: count.optional(), outputTokens: count.optional(),
   }),
   z.strictObject({
@@ -117,11 +124,7 @@ const events = z.discriminatedUnion('eventType', [
     ...attemptFields, eventType: z.literal('attempt_finished'),
     executionStatus, exitCode: z.int().optional(),
     checkMs: duration.optional(), durationMs: duration.optional(),
-    reasonCode: z.enum([
-      ...checkReasons, ...processReasons, 'BUSY', 'CLOSED', 'ACTION_MISMATCH',
-      'INVALID_EXPLANATION', 'NO_ANSWER', 'APPROVAL_ERROR', 'DENIED', 'NO_APPROVAL',
-      'STALE_ACTION', 'unknown',
-    ]).optional(),
+    reasonCode: telemetryAttemptReasonSchema.optional(),
   }),
   z.strictObject({
     ...taskFields, eventType: z.literal('task_finished'),

@@ -2,7 +2,7 @@ import type { Explanation } from '../core/types.js';
 import { environmentKeySource } from './credentials.js';
 import { buildMessages } from './prompt.js';
 import { copyAction, correlationId, parseSettings } from './validation.js';
-import type { LlmDependencies, LlmErrorCode } from './types.js';
+import type { LlmDependencies, LlmErrorCode, LlmObservation } from './types.js';
 
 export const MAX_BODY_BYTES = 64 * 1024;
 const messages: Record<LlmErrorCode, string> = {
@@ -57,14 +57,22 @@ async function readBody(response: Response, signal: AbortSignal): Promise<string
   }
 }
 
-function explanationText(raw: string): string | undefined {
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function readExplanation(raw: string) {
   try {
     const body = JSON.parse(raw);
     const choice = body?.choices?.[0];
     const message = choice?.message;
     if (choice?.finish_reason !== 'stop' || message?.role !== 'assistant' || message?.refusal || message?.function_call || message?.tool_calls?.length) return;
     if (typeof message.content !== 'string' || !message.content.trim()) return;
-    return message.content.trim();
+    return {
+      text: message.content.trim(),
+      inputTokens: tokenCount(body?.usage?.prompt_tokens),
+      outputTokens: tokenCount(body?.usage?.completion_tokens),
+    };
   } catch { return; }
 }
 
@@ -74,7 +82,10 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
   const fetchApi = dependencies.fetch ?? globalThis.fetch;
   const endpoint = `${settings.baseURL}/chat/completions`;
 
-  async function explain(inputAction: unknown): Promise<Explanation> {
+  async function explain(inputAction: unknown, observe?: (observation: LlmObservation) => void): Promise<Explanation> {
+    function report(observation: LlmObservation): void {
+      try { observe?.(observation); } catch { /* The observer cannot affect the explanation. */ }
+    }
     const action = copyAction(inputAction);
     if (!action) return unavailable(correlationId(inputAction), 'INVALID_ACTION');
     const actionId = action.actionId;
@@ -101,7 +112,10 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
         if (signal.aborted) return unavailable(actionId, 'TIMEOUT');
         if (key === undefined || key === '') return unavailable(actionId, 'MISSING_API_KEY');
         if (typeof key !== 'string' || !key.trim() || key !== key.trim() || /[\r\n\0]/.test(key)) return unavailable(actionId, 'INVALID_API_KEY');
-        if (body.includes(key) || actionText.includes(key)) return unavailable(actionId, 'SENSITIVE_DATA');
+        if (body.includes(key) || actionText.includes(key)) {
+          report({ type: 'transfer_withheld', channel: 'llm_request' });
+          return unavailable(actionId, 'SENSITIVE_DATA');
+        }
       }
       try {
         signal.throwIfAborted();
@@ -122,10 +136,17 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
         const raw = await readBody(response, signal);
         signal.throwIfAborted();
         // A provider must not be able to echo the known credential into logs/results.
-        if (key && raw.includes(key)) return unavailable(actionId, 'SENSITIVE_DATA');
-        const text = explanationText(raw);
-        if (!text) return unavailable(actionId, 'INVALID_RESPONSE');
-        if (key && text.includes(key)) return unavailable(actionId, 'SENSITIVE_DATA');
+        const sensitiveBody = key && raw.includes(key);
+        const explanation = sensitiveBody ? undefined : readExplanation(raw);
+        if (sensitiveBody || (key && explanation?.text.includes(key))) {
+          report({ type: 'transfer_withheld', channel: 'llm_response' });
+          return unavailable(actionId, 'SENSITIVE_DATA');
+        }
+        if (!explanation) return unavailable(actionId, 'INVALID_RESPONSE');
+        const { text, inputTokens, outputTokens } = explanation;
+        if (inputTokens !== undefined || outputTokens !== undefined) {
+          report({ type: 'usage', inputTokens, outputTokens });
+        }
         return Object.freeze({ actionId, status: 'available', text });
       } catch (error) {
         return unavailable(actionId, signal.aborted ? 'TIMEOUT' : error instanceof BodyTooLarge ? 'RESPONSE_TOO_LARGE'
