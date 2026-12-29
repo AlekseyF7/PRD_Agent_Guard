@@ -1,10 +1,14 @@
 import { lstat, mkdir, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
+import { readTelemetry } from './export.js';
+import { createJournalAccess, knownSessionIds } from './journal.js';
 import { telemetryEventSchema, type TelemetryEvent } from './schema.js';
 
 export interface TelemetryStorage {
   append(event: TelemetryEvent): Promise<void>;
+  clearSessions?(sessionIds: readonly string[]): Promise<string[]>;
+  holdSession?(sessionId: string): (() => void) | undefined;
 }
 
 export function telemetryDirectory(): string {
@@ -17,11 +21,40 @@ export function telemetryDirectory(): string {
   return join(homedir(), '.local', 'share', 'agent-guard', 'telemetry');
 }
 
-export function createTelemetryStorage(directory = telemetryDirectory()): TelemetryStorage {
-  if (!isAbsolute(directory)) throw new TypeError('Telemetry directory must be absolute');
+// Share reservations between storage instances in this process.
+const heldJournals = new Set<string>();
+
+export function createTelemetryStorage(directory = telemetryDirectory()) {
+  const journals = createJournalAccess(directory);
+
+  function hold(ids: readonly string[]): (() => void) | undefined {
+    const keys = ids.map(id => {
+      const path = resolve(directory, id + '.jsonl');
+      return process.platform === 'win32' ? path.toLowerCase() : path;
+    });
+    if (keys.some(key => heldJournals.has(key))) return undefined;
+    for (const key of keys) heldJournals.add(key);
+    return () => {
+      for (const key of keys) heldJournals.delete(key);
+    };
+  }
 
   return {
-    async append(input) {
+    listSessions: journals.listSessions,
+    readSessions: (ids: readonly string[]) => readTelemetry(journals, ids),
+    // Use the owning collector for cleanup while a writer can still be active.
+    async clearSessions(sessionIds: readonly string[]) {
+      const ids = knownSessionIds(sessionIds);
+      const release = hold(ids);
+      if (!release) throw new Error('Telemetry journal is busy');
+      try {
+        return await journals.clearSessions(ids);
+      } finally {
+        release();
+      }
+    },
+    holdSession: (id: string) => hold(knownSessionIds([id])),
+    async append(input: TelemetryEvent) {
       const parsed = telemetryEventSchema.safeParse(input);
       if (!parsed.success) throw new TypeError('Invalid telemetry event');
       const event = parsed.data;

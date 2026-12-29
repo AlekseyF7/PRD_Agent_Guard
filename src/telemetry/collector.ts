@@ -2,6 +2,7 @@ import {
   createTelemetryId, TELEMETRY_SCHEMA_VERSION, telemetryEventSchema,
   type TelemetryEvent,
 } from './schema.js';
+import { knownSessionIds } from './journal.js';
 import { createTelemetryStorage, type TelemetryStorage } from './storage.js';
 
 type SessionStarted = Extract<TelemetryEvent, { eventType: 'session_started' }>;
@@ -37,8 +38,10 @@ export function createTelemetryCollector({
   }
 
   let session: SessionStarted | undefined;
+  let releaseSession: (() => void) | undefined;
   let closed = false;
   let draining: Promise<void> | undefined;
+  let clearing: Promise<string[]> | undefined;
   let pending = 0;
   let queuedOverflows = 0;
   const queue: (TelemetryEvent | typeof overflow)[] = [];
@@ -109,6 +112,12 @@ export function createTelemetryCollector({
 
   function stop(): Promise<void> {
     session = undefined;
+    const release = releaseSession;
+    releaseSession = undefined;
+    if (release) {
+      if (draining) void draining.then(release, release);
+      else release();
+    }
     return draining ?? Promise.resolve();
   }
 
@@ -120,11 +129,15 @@ export function createTelemetryCollector({
     },
 
     start(context: TelemetrySession): string | undefined {
-      if (closed || session !== undefined || draining !== undefined) return undefined;
+      if (closed || session !== undefined || draining !== undefined || clearing !== undefined) return undefined;
       const event = validate(() => ({
         ...context, ...envelope(createId()), eventType: 'session_started',
       }));
       if (event?.eventType !== 'session_started') return undefined;
+      if (storage.holdSession) {
+        releaseSession = storage.holdSession(event.sessionId);
+        if (!releaseSession) return undefined;
+      }
       session = event;
       warnings.clear();
       enqueue(session, session);
@@ -152,6 +165,30 @@ export function createTelemetryCollector({
     },
 
     stop,
+
+    async clearSessions(sessionIds: readonly string[]): Promise<string[]> {
+      const ids = knownSessionIds(sessionIds);
+      if (ids.length === 0) return [];
+      const clear = storage.clearSessions?.bind(storage);
+      if (!clear) throw new Error('Telemetry cleanup is unavailable');
+
+      // Stop only a selected active session, then let its accepted writes finish.
+      // When already stopped, draining can still refer to the previous session.
+      const writes = session && ids.includes(session.sessionId) ? stop() :
+        session === undefined ? draining : undefined;
+      const previous = clearing;
+      const cleanup = (async () => {
+        await previous?.catch(() => undefined);
+        await writes;
+        return clear(ids);
+      })();
+      clearing = cleanup;
+      try {
+        return await cleanup;
+      } finally {
+        if (clearing === cleanup) clearing = undefined;
+      }
+    },
 
     close(): Promise<void> {
       closed = true;

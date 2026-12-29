@@ -12,7 +12,7 @@ export function createTelemetryId(): string {
 
 // Short numeric IDs are reserved for the examples in 018 and synthetic fixtures.
 const eventId = z.union([z.uuidv4(), z.string().regex(/^e[1-9][0-9]{0,5}$/)]);
-const sessionId = z.union([z.uuidv4(), z.string().regex(/^s[1-9][0-9]{0,5}$/)]);
+export const telemetrySessionIdSchema = z.union([z.uuidv4(), z.string().regex(/^s[1-9][0-9]{0,5}$/)]);
 const attemptId = z.union([z.uuidv4(), z.string().regex(/^a[1-9][0-9]{0,5}$/)]);
 
 // Scenario-controlled codes use separate namespaces. X/Y are the pilot task codes.
@@ -57,7 +57,7 @@ const executionStatus = z.enum([
 const sessionFields = {
   schemaVersion: z.literal(TELEMETRY_SCHEMA_VERSION),
   eventId,
-  sessionId,
+  sessionId: telemetrySessionIdSchema,
   timestamp: z.iso.datetime(),
   mode: z.enum(['A', 'B']),
   client: z.enum(['opencode', 'vscode', 'gigacode', 'unknown']),
