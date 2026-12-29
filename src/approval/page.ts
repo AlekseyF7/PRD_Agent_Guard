@@ -1,10 +1,11 @@
 import type { Action } from '../core/types.js';
 import type { ApprovalRequest, AttemptView, ExecutionResult, HistoryEntry } from '../execution/types.js';
 import type { TelemetryWarning } from '../telemetry/collector.js';
+import type { UserSettings } from '../mcp/settings.js';
 import type { TelemetryReadResult } from '../telemetry/export.js';
 
 type Mode = 'browser' | 'vscode';
-interface UiState { workspaceRoot: string; active?: AttemptView; pending?: ApprovalRequest & { nonce: string }; last?: ExecutionResult; historyCount?: number; historyVersion?: number; telemetry?: TelemetryStatus }
+interface UiState { workspaceRoot: string; active?: AttemptView; pending?: ApprovalRequest & { nonce: string }; last?: ExecutionResult; historyCount?: number; historyVersion?: number; telemetry?: TelemetryStatus; desktopPanel?: boolean }
 interface TelemetryStatus { enabled: boolean; directory: string; warnings: TelemetryWarning[] }
 
 // Kept self-contained: its compiled function body is shared by browser and Webview.
@@ -86,7 +87,7 @@ function panelClient(mode: Mode) {
       const timer = savingCsv ? undefined : setTimeout(() => { calls.delete(id); reject(new Error('Нет ответа сервера.')); }, timeout);
       calls.set(id, { resolve, reject, timer }); bridge.postMessage({ type: 'guard-request', id, path, ...(body !== undefined ? { body } : {}) });
     }) as T;
-    const response = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: 'Bearer ' + (token ?? ''), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(path === '/api/telemetry' ? 60000 : 5000) });
+    const response = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: 'Bearer ' + (token ?? ''), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(path === '/api/connection-check' ? 312000 : path === '/api/telemetry' ? 60000 : 5000) });
     if (!response.ok) throw new Error('Запрос отклонён или решение устарело.');
     return response.json();
   }
@@ -244,6 +245,32 @@ function panelClient(mode: Mode) {
     put('truncated', outputNote);
     put('technical', JSON.stringify(result, null, 2));
   }
+  let notifiedNonce: string | undefined;
+  let notice: Notification | undefined;
+  const notificationButton = button('desktop-notifications');
+  function renderDesktopNotification(state?: UiState) {
+    const eligible = mode === 'browser' && Boolean(state?.desktopPanel);
+    notificationButton.hidden = !eligible || typeof Notification !== 'function' || Notification.permission !== 'default';
+    const next = eligible ? state?.pending?.nonce : undefined;
+    if (eligible || (mode === 'browser' && latest?.desktopPanel)) document.title = next ? 'Нужно решение — Agent Guard' : 'Agent Guard';
+    if (!next || next !== notifiedNonce) {
+      notice?.close();
+      notice = undefined;
+    }
+    if (!next || next === notifiedNonce || !document.hidden ||
+        typeof Notification !== 'function' || Notification.permission !== 'granted') return;
+    try {
+      notice = new Notification('Agent Guard', { body: 'Откройте панель, чтобы проверить действие агента.' });
+      notice.onclick = () => { window.focus(); notice?.close(); };
+      notifiedNonce = next;
+    } catch { /* The browser may not support local notifications. */ }
+  }
+  notificationButton.onclick = () => {
+    if (mode !== 'browser' || !latest?.desktopPanel || typeof Notification !== 'function') return;
+    void Notification.requestPermission().then(() => renderDesktopNotification(latest)).catch(() => {});
+  };
+  document.addEventListener('visibilitychange', () => renderDesktopNotification(latest));
+
   function render(state: UiState) {
     if (state.historyVersion !== latest?.historyVersion || state.last?.actionId !== latest?.last?.actionId) technicalDetails.open = false;
     latest = state; put('error', ''); put('workspace', state.workspaceRoot);
@@ -256,6 +283,7 @@ function panelClient(mode: Mode) {
     if (state.active) lastCard = state.active;
     const card = state.active ?? (state.last?.actionId === lastCard?.action.actionId ? lastCard : undefined);
     pending = state.pending;
+    renderDesktopNotification(state);
     if (state.active) status({ explaining: 'Получаем объяснение', waiting: 'Нужно ваше решение', executing: 'Выполняется…' }[state.active.phase], state.active.phase === 'waiting' ? 'waiting' : 'running');
     else if (state.last) { const label = resultLabel(state.last); status(label.text, label.tone); }
     else status('Готов к работе', 'neutral');
@@ -283,6 +311,7 @@ function panelClient(mode: Mode) {
     try { render(await api<UiState>('/api/state')); checkDisplay(); }
     catch {
       renderTelemetry();
+      renderDesktopNotification();
       pending = undefined; element('buttons').hidden = true; element('cancel').hidden = true;
       status('Сервер остановлен или недоступен', 'offline');
       put('error', latest?.last ? 'Последний полученный результат сохранён ниже.' : 'Связь потеряна. Подтверждённого результата пока нет; проверьте процесс сервера.');
@@ -296,9 +325,91 @@ function panelClient(mode: Mode) {
     finally { sending = false; await refresh(); }
   }
   button('deny').onclick = () => { void decide(true); }; button('allow').onclick = () => { void decide(false); };
+  type SettingsView = { settings: UserSettings; hasKey: boolean };
+  const settingsPane = element('browser-settings');
+  const field = (id: string) => element(id) as HTMLInputElement | HTMLSelectElement;
+  const policyNames = ['file_delete', 'git_destructive', 'git_force_push', 'outside_workspace'] as const;
+  let browserSettings: SettingsView | undefined;
+  let settingsBusy = false;
+  function showKeyFields() {
+    element('browser-key-field').hidden = field('browser-auth').value !== 'apiKey';
+  }
+  function fillSettings(data: SettingsView) {
+    browserSettings = data;
+    const { policies, llm } = data.settings;
+    for (const name of policyNames) field('browser-' + name).value = policies[name];
+    field('browser-api-url').value = llm.baseURL;
+    field('browser-model').value = llm.model;
+    field('browser-timeout').value = String(llm.timeoutMs);
+    field('browser-auth').value = llm.authMode;
+    field('browser-key').value = '';
+    button('browser-forget-key').hidden = !llm.credentialRef?.startsWith('browser:') || !data.hasKey;
+    put('browser-key-status', llm.authMode === 'apiKey'
+      ? data.hasKey ? 'Ключ загружен для этой сессии.' : 'Ключ для этой сессии не загружен.'
+      : 'Подключение без ключа.');
+    showKeyFields();
+  }
+  async function updateBrowserSettings(work: () => Promise<void>) {
+    if (settingsBusy) return;
+    settingsBusy = true;
+    const disabled = ['browser-save-policies', 'browser-save-llm', 'browser-test-llm', 'browser-forget-key'];
+    for (const id of disabled) button(id).disabled = true;
+    put('browser-settings-result', '');
+    try { await work(); }
+    catch { put('browser-settings-result', 'Настройки не применены. Проверьте поля и дождитесь завершения активной команды.'); }
+    finally {
+      settingsBusy = false;
+      for (const id of disabled) button(id).disabled = false;
+      field('browser-key').value = '';
+    }
+  }
   button('settings').onclick = () => {
-    if (bridge) bridge.postMessage({ type: 'guard-settings' });
-    else put('error', 'Настройки доступны в VS Code: команда Agent Guard: настройки.');
+    if (bridge) { bridge.postMessage({ type: 'guard-settings' }); return; }
+    if (!latest?.desktopPanel) { put('error', 'Для этой сессии настройки доступны в VS Code.'); return; }
+    settingsPane.hidden = !settingsPane.hidden;
+    if (!settingsPane.hidden) void updateBrowserSettings(async () => fillSettings(await api<SettingsView>('/api/settings')));
+  };
+  button('browser-close-settings').onclick = () => { settingsPane.hidden = true; field('browser-key').value = ''; };
+  field('browser-auth').onchange = showKeyFields;
+  (element('browser-policy-form') as HTMLFormElement).onsubmit = event => {
+    event.preventDefault();
+    void updateBrowserSettings(async () => {
+      const policies = Object.fromEntries(policyNames.map(name => [name, field('browser-' + name).value]));
+      const data = await api<SettingsView>('/api/browser-settings', { operation: 'policies', policies });
+      // Keep unsaved model input when updating policies.
+      browserSettings = data;
+      put('browser-settings-result', 'Политики сохранены.');
+    });
+  };
+  (element('browser-llm-form') as HTMLFormElement).onsubmit = event => {
+    event.preventDefault();
+    void updateBrowserSettings(async () => {
+      const authMode = field('browser-auth').value;
+      const baseURL = field('browser-api-url').value.trim();
+      const key = authMode === 'apiKey' ? field('browser-key').value : '';
+      if (authMode === 'apiKey' && !key &&
+          (!browserSettings?.hasKey || !browserSettings.settings.llm.credentialRef?.startsWith('browser:') ||
+            baseURL !== browserSettings.settings.llm.baseURL)) {
+        put('browser-settings-result', 'Введите ключ для выбранного адреса.');
+        return;
+      }
+      const llm = { baseURL, model: field('browser-model').value.trim(), timeoutMs: Number(field('browser-timeout').value), authMode };
+      fillSettings(await api<SettingsView>('/api/browser-settings', { operation: 'llm', llm, ...(key ? { key } : {}) }));
+      put('browser-settings-result', 'Подключение сохранено. Можно проверить модель.');
+    });
+  };
+  button('browser-test-llm').onclick = () => {
+    void updateBrowserSettings(async () => {
+      put('browser-settings-result', 'Проверяем сохранённое подключение…');
+      const result = await api<{ message: string }>('/api/connection-check', {});
+      put('browser-settings-result', result.message);
+    });
+  };
+  button('browser-forget-key').onclick = () => {
+    void updateBrowserSettings(async () => {
+      fillSettings(await api<SettingsView>('/api/browser-settings', { operation: 'forgetKey' }));
+      put('browser-settings-result', 'Ключ удалён из подключения.');
+    });
   };
   element('history').ontoggle = () => { if ((element('history') as HTMLDetailsElement).open) void loadHistory(); };
   button('cancel').onclick = async () => { try { await api('/api/cancel', {}); } finally { await refresh(); } };
@@ -378,6 +489,12 @@ button:disabled { opacity: .5; cursor: wait; }
 #allow:hover:not(:disabled) { background: linear-gradient(135deg, #8A50EF, #A16FF2); box-shadow: 0 4px 24px #7B3FE444; }
 #deny { color: var(--danger); background: #FF94A80A; border-color: #FF94A84D; flex: 1 1 120px; }
 #deny:hover:not(:disabled) { background: #FF94A819; border-color: var(--danger); }
+#browser-settings form { display: grid; gap: 12px; }
+#browser-settings form + form { border-top: 1px solid var(--border); margin-top: 20px; padding-top: 16px; }
+#browser-settings label { display: grid; gap: 5px; }
+#browser-settings label[hidden] { display: none; }
+#browser-settings input, #browser-settings select { min-width: 0; width: 100%; padding: 8px; color: var(--text); background: #0e0e14; border: 1px solid var(--border); border-radius: 6px; }
+#browser-settings .settings-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 #settings { background: #7B3FE41A; color: var(--text); border-color: var(--border); }
 #history-list details[data-tone=success] > summary { color: var(--mint); }
 #history-list details[data-tone=denied] > summary, #history-list details[data-tone=error] > summary { color: var(--danger); }
@@ -410,5 +527,29 @@ footer { margin: 22px 2px 0; padding-top: 14px; border-top: 1px solid var(--bord
 [hidden] { display: none !important; }
 @media (max-width: 520px) { main { padding: 20px 14px; } header { gap: 16px; } section { padding: 18px 16px; } h1 { font-size: 23px; } #status { font-size: 11px; } pre { font-size: 12px; padding: 12px; } #command { font-size: 13px; } .eyebrow { font-size: 9px; } }
 @media (prefers-reduced-motion: reduce) { button { transition: none; } }
-</style></head><body><main><header><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 36" fill="none"><path d="M16 2 29 7v10c0 8-6 13-13 17C9 30 3 25 3 17V7L16 2Z" stroke="#7B3FE4" stroke-width="2"/><path d="m10 17 4 4 8-9" stroke="#42E3B4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span><div><small class="eyebrow">КОНТРОЛЬ ДЕЙСТВИЙ АГЕНТА</small><h1>Agent Guard</h1></div></div><span id="status" role="status" aria-live="polite">Подключение…</span><button id="settings">Настройки</button></header><p id="error" role="alert"></p><section id="action-section"><p class="section-label">ПРОВЕРКА КОМАНДЫ</p><small id="workspace"></small><h2 id="heading">Ожидание действия</h2><div id="action-content" hidden><p id="shell"></p><pre id="command"></pre><p id="cwd"></p><p id="risk-summary"></p><small id="analysis"></small><p id="paths"></p><h3>Объяснение</h3><div id="explanation"></div><small id="explanation-protection"></small></div><div id="buttons" hidden><button id="deny">Отказать</button><button id="allow">Разрешить один раз</button></div><button id="cancel" hidden>Отменить попытку</button></section><section id="result-section"><h2 id="result-title">Последний результат</h2><p id="result-summary">Пока нет результатов</p><div id="result-detail" hidden><small id="result-id"></small><p id="result-message"></p><div id="stdout-wrap" hidden><h3>Вывод команды</h3><pre id="stdout"></pre></div><div id="stderr-wrap" hidden><h3>Сообщения об ошибках</h3><pre id="stderr"></pre></div><p id="truncated"></p><details id="technical-details"><summary>Технические данные</summary><pre id="technical"></pre></details></div></section><section><details id="history"><summary>История сессии · <span id="history-count">0</span></summary><p><small>Последние 50 завершённых попыток. Исчезнет после завершения сервера.</small></p><div id="history-list"></div></details></section><section><details id="telemetry"><summary>Локальный сбор телеметрии · <span id="telemetry-status" role="status">Состояние недоступно</span></summary><p>В журнал записываются случайные ID, время UTC, режим и профиль, коды правил, модели и результатов, варианты решения, подтверждённые показы и открытия, длительности, код выхода и доступные счётчики токенов. Команды, рабочие пути, объяснения, вывод и секреты в журнал не входят. Журналы и CSV хранятся локально.</p><p>Папка журнала <code id="telemetry-directory">Папка недоступна</code></p><button id="telemetry-start" disabled>Включить сбор</button> <button id="telemetry-stop" disabled>Остановить сбор</button><h3>Локальные журналы</h3><button id="telemetry-list" disabled>Обновить список</button><label for="telemetry-sessions">Выберите журналы</label><select id="telemetry-sessions" multiple size="4" disabled></select><button id="telemetry-read" disabled>Просмотреть</button> <button id="telemetry-export" disabled>Экспортировать CSV</button> <button id="telemetry-clear" disabled>Удалить выбранные</button><p><small>Ранее выгруженные копии сохранятся после очистки.</small></p><div id="telemetry-clear-confirmation" hidden><p>Удалить выбранные журналы? Сбор остановится, если выбран текущий журнал.</p><button id="telemetry-clear-confirm">Подтвердить удаление</button> <button id="telemetry-clear-back">Отмена</button></div><p id="telemetry-message" role="status"></p><pre id="telemetry-output" hidden></pre></details><p id="telemetry-warning" role="alert"></p></section><footer>Каждое разрешение относится только к показанному действию и действует один раз.</footer></main><script nonce="${nonce}">(${panelClient.toString()})(${JSON.stringify(mode)});</script></body></html>`;
+</style></head><body><main><header><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 36" fill="none"><path d="M16 2 29 7v10c0 8-6 13-13 17C9 30 3 25 3 17V7L16 2Z" stroke="#7B3FE4" stroke-width="2"/><path d="m10 17 4 4 8-9" stroke="#42E3B4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span><div><small class="eyebrow">КОНТРОЛЬ ДЕЙСТВИЙ АГЕНТА</small><h1>Agent Guard</h1></div></div><span id="status" role="status" aria-live="polite">Подключение…</span><button id="settings">Настройки</button></header><button id="desktop-notifications" hidden>Включить уведомления</button><p id="error" role="alert"></p><section id="browser-settings" hidden>
+<h2>Настройки Agent Guard</h2>
+<p>Изменения отменяют ожидающее решение.</p>
+<form id="browser-policy-form">
+<h3>Политики безопасности</h3>
+<label>Удаление файлов<select id="browser-file_delete"><option value="ask">Запросить решение</option><option value="block">Блокировать</option></select></label>
+<label>Разрушительные Git-операции<select id="browser-git_destructive"><option value="ask">Запросить решение</option><option value="block">Блокировать</option></select></label>
+<label>Принудительный push<select id="browser-git_force_push"><option value="ask">Запросить решение</option><option value="block">Блокировать</option></select></label>
+<label>Известные цели вне проекта<select id="browser-outside_workspace"><option value="ask">Запросить решение</option><option value="block">Блокировать</option></select></label>
+<div class="settings-buttons"><button id="browser-save-policies" type="submit">Сохранить политики</button></div>
+</form>
+<form id="browser-llm-form" autocomplete="off">
+<h3>Объясняющая модель</h3>
+<label>Адрес API<input id="browser-api-url" type="url" required></label>
+<label>Идентификатор модели<input id="browser-model" type="text" required></label>
+<label>Тайм-аут, мс<input id="browser-timeout" type="number" min="1000" max="300000" required></label>
+<label>Подключение<select id="browser-auth"><option value="none">Без ключа</option><option value="apiKey">С API-ключом</option></select></label>
+<label id="browser-key-field" hidden>API-ключ на текущую сессию<input id="browser-key" type="password" maxlength="4096" autocomplete="new-password"></label>
+<small id="browser-key-status"></small>
+<div class="settings-buttons"><button id="browser-save-llm" type="submit">Сохранить подключение</button>
+<button id="browser-test-llm" type="button">Проверить подключение</button>
+<button id="browser-forget-key" type="button" hidden>Удалить ключ</button></div>
+</form>
+<p id="browser-settings-result" role="status"></p><button id="browser-close-settings" type="button">Закрыть настройки</button>
+</section><section id="action-section"><p class="section-label">ПРОВЕРКА КОМАНДЫ</p><small id="workspace"></small><h2 id="heading">Ожидание действия</h2><div id="action-content" hidden><p id="shell"></p><pre id="command"></pre><p id="cwd"></p><p id="risk-summary"></p><small id="analysis"></small><p id="paths"></p><h3>Объяснение</h3><div id="explanation"></div><small id="explanation-protection"></small></div><div id="buttons" hidden><button id="deny">Отказать</button><button id="allow">Разрешить один раз</button></div><button id="cancel" hidden>Отменить попытку</button></section><section id="result-section"><h2 id="result-title">Последний результат</h2><p id="result-summary">Пока нет результатов</p><div id="result-detail" hidden><small id="result-id"></small><p id="result-message"></p><div id="stdout-wrap" hidden><h3>Вывод команды</h3><pre id="stdout"></pre></div><div id="stderr-wrap" hidden><h3>Сообщения об ошибках</h3><pre id="stderr"></pre></div><p id="truncated"></p><details id="technical-details"><summary>Технические данные</summary><pre id="technical"></pre></details></div></section><section><details id="history"><summary>История сессии · <span id="history-count">0</span></summary><p><small>Последние 50 завершённых попыток. Исчезнет после завершения сервера.</small></p><div id="history-list"></div></details></section><section><details id="telemetry"><summary>Локальный сбор телеметрии · <span id="telemetry-status" role="status">Состояние недоступно</span></summary><p>В журнал записываются случайные ID, время UTC, режим и профиль, коды правил, модели и результатов, варианты решения, подтверждённые показы и открытия, длительности, код выхода и доступные счётчики токенов. Команды, рабочие пути, объяснения, вывод и секреты в журнал не входят. Журналы и CSV хранятся локально.</p><p>Папка журнала <code id="telemetry-directory">Папка недоступна</code></p><button id="telemetry-start" disabled>Включить сбор</button> <button id="telemetry-stop" disabled>Остановить сбор</button><h3>Локальные журналы</h3><button id="telemetry-list" disabled>Обновить список</button><label for="telemetry-sessions">Выберите журналы</label><select id="telemetry-sessions" multiple size="4" disabled></select><button id="telemetry-read" disabled>Просмотреть</button> <button id="telemetry-export" disabled>Экспортировать CSV</button> <button id="telemetry-clear" disabled>Удалить выбранные</button><p><small>Ранее выгруженные копии сохранятся после очистки.</small></p><div id="telemetry-clear-confirmation" hidden><p>Удалить выбранные журналы? Сбор остановится, если выбран текущий журнал.</p><button id="telemetry-clear-confirm">Подтвердить удаление</button> <button id="telemetry-clear-back">Отмена</button></div><p id="telemetry-message" role="status"></p><pre id="telemetry-output" hidden></pre></details><p id="telemetry-warning" role="alert"></p></section><footer>Каждое разрешение относится только к показанному действию и действует один раз.</footer></main><script nonce="${nonce}">(${panelClient.toString()})(${JSON.stringify(mode)});</script></body></html>`;
 }

@@ -24,12 +24,12 @@ export async function startApprovalHttp(options: { token: string; state: () => u
       if (request.headers.origin && request.headers.origin !== origin) { send(403, { error: 'Forbidden origin' }); return; }
       if (path === '/api/state' && request.method === 'GET') { lastSeen = Date.now(); send(200, options.state()); return; }
       if (options.admin && request.method === 'GET' && ['/api/settings', '/api/history', '/api/telemetry'].includes(path ?? '')) { send(200, await options.admin(path!)); return; }
-      if (request.method !== 'POST' || !['/api/decision', '/api/cancel', ...(options.shown ? ['/api/decision-shown'] : []), ...(options.admin ? ['/api/settings', '/api/key', '/api/connection-check', '/api/telemetry', '/api/details-opened'] : [])].includes(path ?? '')) { send(404, { error: 'Not found' }); return; }
+      if (request.method !== 'POST' || !['/api/decision', '/api/cancel', ...(options.shown ? ['/api/decision-shown'] : []), ...(options.admin ? ['/api/settings', '/api/browser-settings', '/api/key', '/api/connection-check', '/api/telemetry', '/api/details-opened'] : [])].includes(path ?? '')) { send(404, { error: 'Not found' }); return; }
       if (request.headers.origin !== origin || request.headers['content-type'] !== 'application/json') { send(403, { error: 'Forbidden request' }); return; }
       let raw = ''; for await (const chunk of request) { raw += chunk; if (Buffer.byteLength(raw) > 8192) { send(413, { error: 'Too large' }); return; } }
       const input: unknown = JSON.parse(raw);
       if (!input || typeof input !== 'object' || Array.isArray(input)) { send(400, { error: 'Invalid request' }); return; }
-      if (options.admin && ['/api/settings', '/api/key', '/api/connection-check', '/api/telemetry', '/api/details-opened'].includes(path ?? '')) { send(200, await options.admin(path!, input)); return; }
+      if (options.admin && ['/api/settings', '/api/browser-settings', '/api/key', '/api/connection-check', '/api/telemetry', '/api/details-opened'].includes(path ?? '')) { send(200, await options.admin(path!, input)); return; }
       if (path === '/api/decision-shown' && options.shown) {
         if (Object.keys(input).sort().join(',') !== 'actionId,nonce') { send(400, { error: 'Invalid request' }); return; }
         send(options.shown(input as Record<string, unknown>) ? 200 : 409, { ok: true }); return;

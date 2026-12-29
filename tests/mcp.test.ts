@@ -284,3 +284,100 @@ test('withheld explanation still permits exact approved execution without leakin
     assert.doesNotMatch(JSON.stringify(events), new RegExp(marker));
   } finally { await runtime.close(); }
 });
+
+test('Desktop auto-open waits for a decision and opens once per MCP server', async () => {
+  const opened: string[] = [];
+  const runtime = await createRuntime({
+    ...config,
+    policies: { file_delete: 'block', git_destructive: 'block', git_force_push: 'block', outside_workspace: 'block' },
+    desktopPanel: { autoOpen: true },
+  }, { fetch: fakeFetch }, undefined, undefined, undefined, async url => { opened.push(url); });
+  try {
+    assert.equal(opened.length, 0);
+    const blocked = await runtime.service.run({ command: process.platform === 'win32' ? 'Remove-Item -LiteralPath unused.txt' : 'rm -- unused.txt', cwd: workspace });
+    assert.equal(blocked.code, 'POLICY_BLOCK');
+    assert.equal(opened.length, 0);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = runtime.service.run({ command: 'echo desktop-panel-test', cwd: workspace });
+      const pending = await untilPending(runtime.panel.url);
+      assert.deepEqual(opened, [runtime.panel.url]);
+      assert.equal((await decide(runtime.panel.url, pending, 'deny')).status, 200);
+      assert.equal((await result).code, 'DENIED');
+    }
+  } finally { await runtime.close(); }
+});
+
+test('a failed local browser launch allows a later desktop request to retry opening it', async () => {
+  const { desktopPanelLauncher } = await import('../src/approval/open-panel.js');
+  let launches = 0;
+  let failures = 0;
+  const launch = desktopPanelLauncher('http://127.0.0.1:1234/', async () => {
+    if (++launches === 1) throw Error('Synthetic launch failure');
+  }, () => { failures++; });
+  launch();
+  launch();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(launches, 1);
+  assert.equal(failures, 1);
+  launch();
+  await new Promise(resolve => setImmediate(resolve));
+  launch();
+  assert.equal(launches, 2);
+});
+
+test('Desktop browser configures policies and model without a VS Code key source', async () => {
+  const marker = 'synthetic-desktop-browser-api-key';
+  const saves: unknown[] = [];
+  let requests = 0;
+  let load: unknown;
+  const store = { load: () => load, save: (data: unknown) => { saves.push(data); load = data; } };
+  const fixture = { ...config, desktopPanel: { autoOpen: false } };
+  const runtime = await createRuntime(fixture, { fetch: async (_url, init) => {
+    requests++;
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer ' + marker);
+    assert.ok(!String(init?.body).includes(marker));
+    return fakeFetch(_url, init);
+  } }, store);
+  const api = auth(runtime.panel.url);
+  const post = (path: string, value: unknown, origin = api.origin) => fetch(api.origin + path, {
+    method: 'POST', headers: { ...api.headers, Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(value),
+  });
+  const llm = { baseURL: 'https://example.invalid/v1', model: 'test-model', timeoutMs: 2000, authMode: 'apiKey' };
+  try {
+    assert.equal((await post('/api/browser-settings', { operation: 'llm', llm, key: marker }, 'https://foreign.invalid')).status, 403);
+    assert.equal((await post('/api/browser-settings', {
+      operation: 'llm', llm: { ...llm, baseURL: 'http://example.invalid/v1' }, key: marker,
+    })).status, 400);
+    assert.equal((await post('/api/browser-settings', {
+      operation: 'llm', llm: { ...llm, model: marker }, key: marker,
+    })).status, 400);
+    const saved = await post('/api/browser-settings', { operation: 'llm', llm, key: marker });
+    assert.equal(saved.status, 200);
+    const meta = await saved.json();
+    assert.equal(meta.hasKey, true);
+    assert.ok(!JSON.stringify(meta).includes(marker));
+    assert.ok(!JSON.stringify(saves).includes(marker));
+    assert.equal((await post('/api/browser-settings', { operation: 'llm', llm: { ...llm, baseURL: 'https://other.invalid/v1' } })).status, 400);
+    assert.equal((await (await post('/api/connection-check', {})).json()).ok, true);
+    assert.equal(requests, 1);
+    assert.equal((await post('/api/browser-settings', {
+      operation: 'policies', policies: { ...meta.settings.policies, file_delete: 'block' },
+    })).status, 200);
+    const blocked = await runtime.service.run({
+      command: process.platform === 'win32' ? 'Remove-Item -LiteralPath unused.txt' : 'rm -- unused.txt', cwd: workspace,
+    });
+    assert.equal(blocked.code, 'POLICY_BLOCK');
+    assert.equal(requests, 1);
+    assert.equal((await (await post('/api/browser-settings', { operation: 'forgetKey' })).json()).hasKey, false);
+    assert.equal((await (await post('/api/connection-check', {})).json()).code, 'MISSING_API_KEY');
+    assert.equal(requests, 1);
+  } finally { await runtime.close(); }
+  const fresh = await createRuntime(fixture, {}, store);
+  try {
+    const next = auth(fresh.panel.url);
+    const info = await (await fetch(next.origin + '/api/settings', { headers: next.headers })).json();
+    assert.equal(info.hasKey, false);
+    assert.equal(info.settings.llm.model, 'test-model');
+    assert.equal(info.settings.policies.file_delete, 'block');
+  } finally { await fresh.close(); }
+});

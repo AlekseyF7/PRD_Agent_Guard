@@ -7,6 +7,7 @@ export const runtimeConfigSchema = z.object({
   policies: z.object({ file_delete: policy, git_destructive: policy, git_force_push: policy, outside_workspace: policy }).strict().default(DEFAULT_POLICIES),
   llm: z.object({ baseURL: z.string(), model: z.string(), timeoutMs: z.number().positive().max(2_147_483_647), authMode: z.enum(['apiKey', 'none']), credentialRef: z.string().optional() }).strict(),
   pilot: pilotContextSchema.optional(),
+  desktopPanel: z.strictObject({ autoOpen: z.boolean().default(false) }).optional(),
   protectedLiterals: z.array(z.string().trim().min(1).max(128).refine(value => !/[\r\n\0]/.test(value))).max(32).default([]),
   commandTimeoutMs: z.number().int().positive().max(2_147_483_647).default(120000),
   approvalTimeoutMs: z.number().int().positive().max(2_147_483_647).default(120000),
