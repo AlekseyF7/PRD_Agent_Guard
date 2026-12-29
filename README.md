@@ -63,7 +63,7 @@ npm test
 
 Это независимая библиотека проверки действий, без запуска команд, LLM и UI.
 Код: [src/core/index.ts](src/core/index.ts). Сборка — в игнорируемом `dist/`.
-Контракт: [003](specs/003-contract-and-core.md), результаты и ограничения:
+Контракт: [003](specs/core/003-contract-and-core.md), результаты и ограничения:
 [отчёт ядра](docs/research/core-checks.md).
 
 

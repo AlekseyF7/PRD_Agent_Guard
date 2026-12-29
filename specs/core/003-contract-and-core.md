@@ -4,14 +4,14 @@
 
 Исполнитель — Алексей Фадеев, ревьюер — Александр Чудаев. Итерация — Демо 2,
 28.11.2026, спринт S02. Контракт принят Алексеем 27.11.2026;
-реализация и самопроверка описаны в [отчёте](../docs/research/core-checks.md).
+реализация и самопроверка описаны в [отчёте](../../docs/research/core-checks.md).
 Для закрытия 003 ещё требуется независимое ревью Александра.
 
-Источники: [PRD](../references/PRD_Agent_Guard.docx),
-[требования](../docs/requirements.md), [архитектура](../docs/architecture.md),
-[решение команды ADR-002](../docs/decisions/002-core-contract-and-user-policies.md),
-[спринт](../SPRINT.md), [001](001-opencode-research.md),
-[002](002-demo2-requirements.md), [профиль разработчика](../agents/developer.md).
+Источники: [PRD](../../references/PRD_Agent_Guard.docx),
+[требования](../../docs/requirements.md), [архитектура](../../docs/architecture.md),
+[решение команды ADR-002](../../docs/decisions/002-core-contract-and-user-policies.md),
+[спринт](../../SPRINT.md), [001](../integrations/001-opencode-research.md),
+[002](../planning-release/002-demo2-requirements.md), [профиль разработчика](../../agents/developer.md).
 
 Цель — реализовать независимое от агента расширяемое ядро: проверка входа,
 небольшой набор правил риска, пользовательские политики и неизменяемое действие.
@@ -20,8 +20,8 @@
 
 ## Входные данные и зависимости
 
-[Исследование macOS](../docs/research/opencode-macos-checks.md) и
-[опыты перед 003](../docs/research/pre003/README.md) подтверждают MCP/echo
+[Исследование macOS](../../docs/research/opencode-macos-checks.md) и
+[опыты перед 003](../../docs/research/pre003/README.md) подтверждают MCP/echo
 и перечисленные там ограничения на OpenCode v2.4.2. Протокольные имитации
 подтверждения не доказывают доверенный UI: headless elicitation осталась без
 ответа. Ядро можно реализовать без OpenCode; интеграционный канал 004/006

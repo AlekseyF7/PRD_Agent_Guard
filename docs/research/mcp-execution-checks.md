@@ -1,9 +1,9 @@
 # Реализация и проверка MCP/исполнения 006
 
 Дата: 27.11.2026. Ветка: feature/aleksey/006-mcp-execution.
-Основание: [006](../../specs/006-mcp-execution.md),
-[контракт 003](../../specs/003-contract-and-core.md),
-[LLM-клиент 005](../../specs/005-llm-client.md).
+Основание: [006](../../specs/core/006-mcp-execution.md),
+[контракт 003](../../specs/core/003-contract-and-core.md),
+[LLM-клиент 005](../../specs/core/005-llm-client.md).
 Это отчёт о реализации и самопроверке; независимая приёмка ещё требуется.
 
 ## Что реализовано

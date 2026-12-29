@@ -5,7 +5,7 @@
 действию работают. Это свидетельство участника, не автоматизированный прогон;
 actionId и подробный протокол нового прогона не предоставлены.
 
-Это отчёт о частичном выполнении [004](../../specs/004-opencode-integration.md),
+Это отчёт о частичном выполнении [004](../../specs/integrations/004-opencode-integration.md),
 не приёмка всей интеграции. Код находится в ветке feature/aleksey/004-opencode-integration,
 созданной с разрешения Алексея от 006 без слияния в dev.
 
@@ -275,5 +275,5 @@ npm run check, npm test, git diff --check. Полная серия: 223/223 те
 - README.md, docs/architecture.md, docs/research/mcp-execution-checks.md,
   docs/research/opencode-integration.md, extensions/vscode/README.md — описание
   реализации, инструкции и честные границы проверки.
-- specs/004-opencode-integration.md, specs/006-mcp-execution.md — требования
+- specs/integrations/004-opencode-integration.md, specs/core/006-mcp-execution.md — требования
   второго этапа, зафиксированные до кода отдельным коммитом b85f0bc.
