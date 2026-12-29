@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { UserDecision } from '../core/types.js';
 import type { AttemptTelemetry } from '../telemetry/attempt.js';
 import type { ApprovalRequest } from '../execution/types.js';
-export function createApprovalBroker() {
+export function createApprovalBroker(onPending?: () => void) {
   let pending: { request: ApprovalRequest; nonce: string; resolve: (decision: UserDecision) => void; cleanup: () => void; shown?: () => void } | undefined;
   return {
     request(request: ApprovalRequest, signal: AbortSignal, _telemetry?: AttemptTelemetry, shown?: () => void): Promise<UserDecision> {
@@ -11,6 +11,7 @@ export function createApprovalBroker() {
         const abort = () => { if (pending?.request.action.actionId === request.action.actionId) pending = undefined; reject(new Error('Approval cancelled')); };
         signal.addEventListener('abort', abort, { once: true });
         pending = { request, nonce: randomUUID(), resolve, ...(shown ? { shown } : {}), cleanup: () => signal.removeEventListener('abort', abort) };
+        try { onPending?.(); } catch { /* Presentation errors leave approval available. */ }
       });
     },
     state: () => pending ? { ...pending.request, nonce: pending.nonce } : undefined,

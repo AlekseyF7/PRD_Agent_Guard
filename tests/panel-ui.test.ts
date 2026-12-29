@@ -143,3 +143,65 @@ test('history is loaded on expansion, renders untrusted text safely, and has no 
   assert.equal(list.querySelector('img,script,button'), null);
   assert.equal(list.querySelector('strong')?.textContent, 'Описание');
 });
+
+test('Desktop panel sends one generic browser notification only after permission for a hidden tab', async t => {
+  const notices: { title: string; body: string | undefined }[] = [];
+  let permission: NotificationPermission = 'default';
+  const dom = new JSDOM(approvalPage('test-nonce'), {
+    runScripts: 'dangerously', url: 'http://127.0.0.1:1234/#token=fake-test-token',
+    beforeParse(window) {
+      Object.defineProperty(window, 'AbortSignal', { value: AbortSignal });
+      Object.defineProperty(window.document, 'hidden', { value: true });
+      window.fetch = async () => new Response(JSON.stringify({ ...ready(), desktopPanel: true }));
+      class FakeNotification {
+        static get permission() { return permission; }
+        static async requestPermission() { permission = 'granted'; return permission; }
+        constructor(title: string, options: NotificationOptions) { notices.push({ title, body: options.body }); }
+        close() {}
+      }
+      Object.defineProperty(window, 'Notification', { value: FakeNotification });
+    },
+  });
+  t.after(() => dom.window.close());
+  await tick();
+  const document = dom.window.document;
+  assert.equal(document.title, 'Нужно решение — Agent Guard');
+  assert.equal(notices.length, 0);
+  document.getElementById('desktop-notifications')!.click();
+  await tick();
+  document.dispatchEvent(new dom.window.Event('visibilitychange'));
+  assert.deepEqual(notices, [{ title: 'Agent Guard', body: 'Откройте панель, чтобы проверить действие агента.' }]);
+  assert.equal(document.getElementById('desktop-notifications')!.hidden, true);
+});
+
+test('Desktop settings open and submit the selected policy directly in the browser panel', async t => {
+  const posted: unknown[] = [];
+  const metadata = { hasKey: false, settings: {
+    policies: { file_delete: 'ask', git_destructive: 'block', git_force_push: 'block', outside_workspace: 'block' },
+    llm: { baseURL: 'http://127.0.0.1:1234/v1', model: 'test', authMode: 'none', timeoutMs: 1000 },
+  } };
+  const dom = new JSDOM(approvalPage('test-nonce'), {
+    runScripts: 'dangerously', url: 'http://127.0.0.1:1234/#token=fake-test-token',
+    beforeParse(window) {
+      Object.defineProperty(window, 'AbortSignal', { value: AbortSignal });
+      window.fetch = async (input, init) => {
+        if (input === '/api/browser-settings') posted.push(JSON.parse(String(init?.body)));
+        return Response.json(input === '/api/settings' || input === '/api/browser-settings' ? metadata : {
+          workspaceRoot: '/synthetic', desktopPanel: true,
+        });
+      };
+    },
+  });
+  t.after(() => dom.window.close());
+  await tick();
+  const document = dom.window.document;
+  document.getElementById('settings')!.click();
+  await tick();
+  assert.equal(document.getElementById('browser-settings')!.hidden, false);
+  const policy = document.getElementById('browser-file_delete') as HTMLSelectElement;
+  assert.equal(policy.value, 'ask');
+  policy.value = 'block';
+  document.getElementById('browser-policy-form')!.dispatchEvent(new dom.window.Event('submit', { cancelable: true }));
+  await tick();
+  assert.deepEqual(posted, [{ operation: 'policies', policies: { ...metadata.settings.policies, file_delete: 'block' } }]);
+});
