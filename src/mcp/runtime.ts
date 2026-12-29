@@ -10,6 +10,7 @@ import { createExecutionService } from '../execution/service.js';
 import { createProcessExecutor } from '../execution/process.js';
 import { noPosixParsing, powerShellRule } from '../execution/powershell.js';
 import { runtimeConfigSchema } from './config.js';
+import { checkUnmaskable } from '../security/transfer.js';
 import { settingsSchema, type SettingsStore } from './settings.js';
 import { createMcpServer } from './server.js';
 import { createTelemetryCollector, type TelemetryCollector } from '../telemetry/collector.js';
@@ -56,12 +57,13 @@ export async function createRuntime(
     if (candidate.llm.authMode === 'apiKey' && !/^(?:vscode:[0-9a-f-]{36}|[A-Za-z_][A-Za-z0-9_]*)$/.test(candidate.llm.credentialRef ?? '')) throw Error('Invalid reference');
     const coreConfig = { workspaceRoot: candidate.workspaceRoot, mode: 'paranoid', policies: candidate.policies };
     const core = shell === 'windows-powershell' ? createCore(coreConfig, [powerShellRule], noPosixParsing) : createCore(coreConfig);
-    const llm = createLlmClient(candidate.llm, { ...llmDependencies, resolveApiKey: source });
+    const llm = createLlmClient(candidate.llm, { ...llmDependencies, resolveApiKey: source, knownSecrets: () => secrets, protectedLiterals: candidate.protectedLiterals });
     const dependencies: ExecutionDependencies = {
       check: core.check, explain: llm.explain, explanationModel: llm.settings.model,
       approve: broker.request, shell,
       approvalTimeoutMs: candidate.approvalTimeoutMs,
-      execute: createProcessExecutor({ shell, timeoutMs: candidate.commandTimeoutMs, outputLimitBytes: candidate.outputLimitBytes, redact }),
+      inspectHistory: (text: string) => checkUnmaskable(text, secrets, candidate.protectedLiterals),
+      execute: createProcessExecutor({ shell, timeoutMs: candidate.commandTimeoutMs, outputLimitBytes: candidate.outputLimitBytes, redact, protectedLiterals: candidate.protectedLiterals }),
     };
     return { core, llm, dependencies };
   };

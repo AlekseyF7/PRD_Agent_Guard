@@ -63,7 +63,7 @@ npm test
 
 Это независимая библиотека проверки действий, без запуска команд, LLM и UI.
 Код: [src/core/index.ts](src/core/index.ts). Сборка — в игнорируемом `dist/`.
-Контракт: [003](specs/003-contract-and-core.md), результаты и ограничения:
+Контракт: [003](specs/core/003-contract-and-core.md), результаты и ограничения:
 [отчёт ядра](docs/research/core-checks.md).
 
 
@@ -101,3 +101,9 @@ npm test
 сохраняется через SecretStorage VS Code; несекретные настройки — отдельно от
 проекта. История хранит последние 50 завершённых попыток до остановки сервера.
 [Проверка нового меню и ограничения](docs/research/opencode-integration.md#settings-and-history).
+
+## GigaCode в VS Code
+
+Для профиля GigaCode используйте `npm run guard:gigacode -- PROJECT CONFIG OUTPUT`.
+Установка в чистый проект и проверка обычного запроса описаны в
+[инструкции 028](docs/research/gigacode-vscode-baseline.md).

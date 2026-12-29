@@ -109,7 +109,8 @@ const events = z.discriminatedUnion('eventType', [
     dataClasses: z.array(z.enum([
       'credentials', 'confidential_content', 'personal_internal', 'custom_pattern', 'unknown',
     ])).optional(),
-    reasonCode: z.enum(['SENSITIVE_DATA', 'CHECK_FAILED', 'unknown']).optional(),
+    reasonCode: z.enum(['CLEAR', 'MASKED_DATA', 'PRIVATE_KEY', 'KNOWN_SECRET', 'UNVERIFIED_INPUT',
+      'LOCAL_PATTERN', 'SENSITIVE_DATA', 'CHECK_FAILED', 'unknown']).optional(),
   }),
   z.strictObject({
     ...attemptFields, eventType: z.literal('llm_finished'),

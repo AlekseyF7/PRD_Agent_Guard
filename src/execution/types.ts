@@ -1,3 +1,4 @@
+import type { TransferCheck } from '../security/transfer.js';
 import type { Action, CheckResult, Explanation, UserDecision } from '../core/types.js';
 import type { LlmObservation } from '../llm/types.js';
 import type { AttemptTelemetry } from '../telemetry/attempt.js';
@@ -9,6 +10,7 @@ export interface ProcessResult {
   readonly stderr: string;
   readonly stdoutTruncated: boolean;
   readonly stderrTruncated: boolean;
+  readonly outputProtection?: Readonly<Record<'stdout' | 'stderr', TransferCheck>>;
   readonly code?: 'SPAWN_ERROR' | 'TIMEOUT' | 'CANCELLED' | 'PROCESS_SIGNAL' | 'RESULT_UNKNOWN';
 }
 export type ExecutionResult = (ProcessResult & { readonly actionId: string }) |
@@ -22,6 +24,7 @@ export interface ExecutionDependencies {
   readonly execute: (action: Action, signal: AbortSignal) => Promise<ProcessResult>;
   readonly shell: ShellProfile;
   readonly approvalTimeoutMs: number;
+  readonly inspectHistory?: (text: string) => TransferCheck | undefined;
 }
 export interface AttemptView {
   readonly phase: 'explaining' | 'waiting' | 'executing';

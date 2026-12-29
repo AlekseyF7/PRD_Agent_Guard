@@ -163,9 +163,10 @@ test('MCP B records a deny, concurrent BUSY, approval/recheck, and a real nonzer
     const starts = events.filter(event => event.eventType === 'attempt_started');
     const traces = starts.map(start => events.filter(event => 'attemptId' in event && event.attemptId === start.attemptId));
     assert.deepEqual(traces.map(trace => trace.map(event => event.eventType)), [
-      ['attempt_started', 'rules_checked', 'llm_finished', 'decision_finished', 'attempt_finished'],
+      ['attempt_started', 'rules_checked', 'transfer_checked', 'transfer_checked', 'llm_finished', 'decision_finished', 'transfer_checked', 'attempt_finished'],
       ['attempt_started', 'attempt_finished'],
-      ['attempt_started', 'rules_checked', 'llm_finished', 'decision_finished', 'rules_checked', 'attempt_finished'],
+      ['attempt_started', 'rules_checked', 'transfer_checked', 'transfer_checked', 'llm_finished', 'decision_finished', 'rules_checked',
+        'transfer_checked', 'transfer_checked', 'attempt_finished'],
     ]);
     assert.equal(new Set(starts.map(event => event.attemptId)).size, 3);
     const decisions = events.filter(event => event.eventType === 'decision_finished');
@@ -222,14 +223,19 @@ for (const scenario of ['request key', 'response key', 'timeout', 'HTTP error'] 
       assert.equal((await result).isError, !allowDegraded);
       await telemetry.stop();
       const transfers = rows.filter(row => row.eventType === 'transfer_checked');
+      const expected = [
+        ['llm_request', scenario === 'request key' ? 'withheld' : 'masked'],
+        ...(scenario === 'response key' ? [['llm_response', 'withheld']] : []),
+        ...(scenario === 'HTTP error' ? [['mcp_result', 'pass']] : []),
+        ['history', scenario === 'request key' ? 'withheld' : 'masked'],
+      ];
+      assert.deepEqual(transfers.map(({ channel, transferDecision }) => [channel, transferDecision]), expected);
+      const knownKey = transfers.find(({ channel, transferDecision }) => channel.startsWith('llm_') && transferDecision === 'withheld');
       if (scenario === 'request key' || scenario === 'response key') {
-        assert.deepEqual(transfers.map(({ channel, transferDecision, dataClasses, reasonCode }) =>
-          ({ channel, transferDecision, dataClasses, reasonCode })), [{
-          channel: scenario === 'request key' ? 'llm_request' : 'llm_response',
-          transferDecision: 'withheld', dataClasses: ['credentials'], reasonCode: 'SENSITIVE_DATA',
-        }]);
+        assert.deepEqual(knownKey?.dataClasses, ['credentials']);
+        assert.equal(knownKey.reasonCode, 'KNOWN_SECRET');
       } else {
-        assert.equal(transfers.length, 0);
+        assert.equal(knownKey, undefined);
       }
       assert.equal(sends, scenario === 'request key' ? 0 : 1);
       const event = rows.find(row => row.eventType === 'llm_finished');
@@ -241,3 +247,40 @@ for (const scenario of ['request key', 'response key', 'timeout', 'HTTP error'] 
     } finally { await client.close(); await runtime.close(); }
   });
 }
+
+test('withheld explanation still permits exact approved execution without leaking protected output or history', async () => {
+  const marker = 'synthetic-private-report-value';
+  const file = 'protected-result.txt';
+  const command = process.platform === 'win32'
+    ? `Set-Content -NoNewline -LiteralPath ${file} -Value '${marker}'; Write-Output '${marker}'`
+    : `printf '%s' '${marker}' > ${file}; printf '%s' '${marker}'`;
+  let requests = 0;
+  const events: TelemetryEvent[] = [];
+  const telemetry = createTelemetryCollector({ storage: { async append(event) { events.push(event); } } });
+  assert.ok(telemetry.start(t4Session));
+  const runtime = await createRuntime({ ...config, protectedLiterals: [marker] }, {
+    fetch: async (...args) => { requests++; return fakeFetch(...args); },
+  }, undefined, telemetry);
+  try {
+    const attempt = runtime.service.run({ command, cwd: workspace });
+    const card = await untilPending(runtime.panel.url);
+    assert.equal(card.action.command, command);
+    assert.equal(card.explanation.status, 'unavailable');
+    assert.equal(card.explanation.dataProtection.request.reasonCode, 'LOCAL_PATTERN');
+    assert.equal((await decide(runtime.panel.url, card, 'allow_once_without_explanation')).status, 200);
+    const result = await attempt;
+    assert.equal(requests, 0);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout, '');
+    assert.equal(result.outputProtection?.stdout.decision, 'withheld');
+    assert.equal(readFileSync(join(workspace, file), 'utf8'), marker);
+    assert.ok(!JSON.stringify(runtime.service.history()).includes(marker));
+    await telemetry.stop();
+    const transfers = events.filter(event => event.eventType === 'transfer_checked');
+    assert.deepEqual(transfers.map(event => event.channel), ['llm_request', 'mcp_result', 'history']);
+    assert.ok(transfers.every(event => event.transferDecision === 'withheld' && event.reasonCode === 'LOCAL_PATTERN' &&
+      event.dataClasses?.includes('custom_pattern')));
+    assert.doesNotMatch(JSON.stringify(events), new RegExp(marker));
+  } finally { await runtime.close(); }
+});

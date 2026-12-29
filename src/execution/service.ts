@@ -1,7 +1,9 @@
 import { lstatSync } from 'node:fs';
+import { checkUnmaskable, createTransferFilter, type TransferCheck } from '../security/transfer.js';
 import type { Action, Explanation, UserDecision } from '../core/types.js';
 import type { AttemptView, ExecutionDependencies, ExecutionResult, HistoryEntry } from './types.js';
 import { startExecutionAttempt, type AttemptTelemetry } from '../telemetry/attempt.js';
+import { recordTransfer } from '../telemetry/transfer.js';
 import type { TelemetryCollector } from '../telemetry/collector.js';
 import { telemetryAttemptReasonSchema, telemetryLlmReasonSchema, telemetryModelSchema, telemetryRuleIdSchema, type PilotContext } from '../telemetry/schema.js';
 
@@ -106,9 +108,8 @@ export function createExecutionService(initial: ExecutionDependencies, {
       try {
         explanation = await abortable(current.explain(action, telemetry && (observation => {
           if (!observing || signal.aborted) return;
-          if (observation.type === 'transfer_withheld') {
-            telemetry.record({ eventType: 'transfer_checked', channel: observation.channel,
-              transferDecision: 'withheld', dataClasses: ['credentials'], reasonCode: 'SENSITIVE_DATA' });
+          if (observation.type === 'transfer_checked') {
+            recordTransfer(telemetry, observation.channel, [observation.check]);
           } else {
             inputTokens = observation.inputTokens;
             outputTokens = observation.outputTokens;
@@ -140,9 +141,10 @@ export function createExecutionService(initial: ExecutionDependencies, {
       }
       if (explanation.actionId !== action.actionId) return no('ACTION_MISMATCH', 'Ответ относится к другому действию.', action.actionId);
       // Snapshot the explanation too; integrations cannot mutate an in-flight card.
+      const dataProtection = explanation.dataProtection ? { dataProtection: structuredClone(explanation.dataProtection) } : {};
       explanation = explanation.status === 'available'
-        ? Object.freeze({ actionId: action.actionId, status: 'available', text: explanation.text })
-        : Object.freeze({ actionId: action.actionId, status: 'unavailable', error: Object.freeze({ ...explanation.error }) });
+        ? Object.freeze({ actionId: action.actionId, status: 'available', text: explanation.text, ...dataProtection })
+        : Object.freeze({ actionId: action.actionId, status: 'unavailable', error: Object.freeze({ ...explanation.error }), ...dataProtection });
       if (explanation.status === 'available' && !explanation.text.trim()) return no('INVALID_EXPLANATION', 'Некорректный ответ объяснения.', action.actionId);
       // Freeze checkMs at approval readiness. The recheck has its own measurement.
       finishCheck();
@@ -202,8 +204,39 @@ export function createExecutionService(initial: ExecutionDependencies, {
   async function finishRun(input: unknown, external?: AbortSignal): Promise<ExecutionResult> {
     const telemetry = startExecutionAttempt(collector, pilot);
     const progress: AttemptProgress = {};
+    const current = deps;
     const result = await perform(input, external, telemetry, progress);
     const { action, attempt, decision, checkMs, executionMs } = progress;
+    if (result.status !== 'not_executed' && result.outputProtection) {
+      recordTransfer(telemetry, 'mcp_result', Object.values(result.outputProtection));
+    }
+    if (!(result.status === 'not_executed' && result.code === 'BUSY')) {
+      last = result;
+      let shortened = false;
+      const clip = (text: string, limit: number) => { if (text.length > limit) { shortened = true; return text.slice(0, limit); } return text; };
+      const brief = result.status === 'not_executed' ? result : Object.freeze({ ...result, stdout: clip(result.stdout, 4096), stderr: clip(result.stderr, 4096) });
+      const explanation = attempt?.explanation;
+      const historyFilter = createTransferFilter();
+      const historyChecks: TransferCheck[] = [];
+      function historyText(text: string): string {
+        const protectedText = current.inspectHistory?.(text) ?? checkUnmaskable(text);
+        if (protectedText) {
+          historyChecks.push(protectedText);
+          return '[Данные скрыты]';
+        }
+        // Filter before clipping so a partial value cannot skip detection.
+        return historyFilter.mask(text);
+      }
+      const entry = { historyId: ++historyVersion, finishedAt: new Date().toISOString(),
+        ...(action ? { command: clip(historyText(action.command), 8192), cwd: historyText(action.cwd) } : {}),
+        ...(explanation ? { explanation: clip(historyText(explanation.status === 'available' ? explanation.text : explanation.error.message), 4096) } : {}),
+        ...(decision ? { decision: decision.outcome } : {}),
+        result: brief, shortened };
+      if (action || explanation) recordTransfer(telemetry, 'history', [historyFilter.result(), ...historyChecks]);
+      history.push(Object.freeze(entry));
+      if (telemetry) detailAttempts.set(entry.historyId, telemetry);
+      if (history.length > 50) detailAttempts.delete(history.shift()!.historyId);
+    }
     telemetry?.record({
       eventType: 'attempt_finished',
       executionStatus: result.status,
@@ -212,21 +245,6 @@ export function createExecutionService(initial: ExecutionDependencies, {
       ...(executionMs !== undefined ? { durationMs: executionMs } : {}),
       ...(result.code !== undefined ? { reasonCode: telemetryAttemptReasonSchema.safeParse(result.code).data ?? 'unknown' } : {}),
     });
-    if (!(result.status === 'not_executed' && result.code === 'BUSY')) {
-      last = result;
-      let shortened = false;
-      const clip = (text: string, limit: number) => { if (text.length > limit) { shortened = true; return text.slice(0, limit); } return text; };
-      const brief = result.status === 'not_executed' ? result : Object.freeze({ ...result, stdout: clip(result.stdout, 4096), stderr: clip(result.stderr, 4096) });
-      const explanation = attempt?.explanation;
-      const entry = { historyId: ++historyVersion, finishedAt: new Date().toISOString(),
-        ...(action ? { command: clip(action.command, 8192), cwd: action.cwd } : {}),
-        ...(explanation ? { explanation: clip(explanation.status === 'available' ? explanation.text : explanation.error.message, 4096) } : {}),
-        ...(decision ? { decision: decision.outcome } : {}),
-        result: brief, shortened };
-      history.push(Object.freeze(entry));
-      if (telemetry) detailAttempts.set(entry.historyId, telemetry);
-      if (history.length > 50) detailAttempts.delete(history.shift()!.historyId);
-    }
     return result;
   }
 

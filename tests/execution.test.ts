@@ -171,7 +171,7 @@ test('real safe process output is capped while streaming', async () => {
   const execute = createProcessExecutor({ shell: profile, timeoutMs: 10000, outputLimitBytes: 32 });
   const command = process.platform === 'win32' ? "Write-Output ('x' * 10000)" : "i=0; while [ $i -lt 1000 ]; do printf x; i=$((i+1)); done";
   const result = await execute(snapshot(command), new AbortController().signal);
-  assert.equal(result.stdoutTruncated, true); assert.equal(Buffer.byteLength(result.stdout), 32);
+  assert.equal(result.stdoutTruncated, true); assert.equal(result.stdout, ''); assert.equal(result.outputProtection?.stdout.decision, 'withheld');
 });
 test('real process timeout/cancellation are distinct from normal completion', async () => {
   for (const cancel of [false, true]) {
@@ -237,7 +237,7 @@ test('telemetry times automatic check, recheck, and executor separately and pass
   const related = events.filter(event => 'attemptId' in event);
   assert.ok(related.every(event => event.attemptId === approvalAttemptId));
   assert.deepEqual(related.map(event => event.eventType),
-    ['attempt_started', 'rules_checked', 'llm_finished', 'decision_finished', 'rules_checked', 'attempt_finished']);
+    ['attempt_started', 'rules_checked', 'llm_finished', 'decision_finished', 'rules_checked', 'transfer_checked', 'attempt_finished']);
   const decision = related.find(event => event.eventType === 'decision_finished');
   assert.equal(decision?.userDecision, 'allow_once');
   assert.equal(decision.durationMs, undefined);
@@ -275,8 +275,10 @@ test('policy block and invalid input omit later stages, while failed recheck and
   const starts = events.filter(event => event.eventType === 'attempt_started');
   const traces = starts.map(start => events.filter(event => 'attemptId' in event && event.attemptId === start.attemptId));
   assert.equal(traces.length, 4);
+  assert.deepEqual(traces[0]!.map(event => event.eventType), ['attempt_started', 'rules_checked', 'attempt_finished']);
+  assert.deepEqual(traces[1]!.map(event => event.eventType), ['attempt_started', 'rules_checked', 'transfer_checked', 'attempt_finished']);
+  assert.equal(traces[1]!.find(event => event.eventType === 'transfer_checked')?.channel, 'history');
   for (const trace of traces.slice(0, 2)) {
-    assert.deepEqual(trace.map(event => event.eventType), ['attempt_started', 'rules_checked', 'attempt_finished']);
     assert.equal(trace.find(event => event.eventType === 'attempt_finished')?.durationMs, undefined);
   }
   assert.deepEqual(traces[1]!.find(event => event.eventType === 'rules_checked')?.ruleIds, ['shell.rm']);
@@ -343,7 +345,8 @@ test('closing a pending explanation records cancellation once and ignores late o
   const instance = createExecutionService(dependencies({
     explain: async (action, observe) => {
       await gate;
-      observe?.({ type: 'transfer_withheld', channel: 'llm_response' });
+      observe?.({ type: 'transfer_checked', channel: 'llm_response',
+        check: { decision: 'withheld', reasonCode: 'KNOWN_SECRET', dataClasses: ['TOKEN'] } });
       return explain(action);
     },
   }), { collector });
@@ -353,6 +356,18 @@ test('closing a pending explanation records cancellation once and ignores late o
   release();
   await pause();
   await collector.close();
-  assert.deepEqual(events.map(event => event.eventType), ['session_started', 'attempt_started', 'rules_checked', 'attempt_finished']);
+  assert.deepEqual(events.map(event => event.eventType), ['session_started', 'attempt_started', 'rules_checked', 'transfer_checked', 'attempt_finished']);
+  assert.equal(events.find(event => event.eventType === 'transfer_checked')?.channel, 'history');
   assert.equal(events.find(event => event.eventType === 'attempt_finished')?.reasonCode, 'CANCELLED');
+});
+
+test('safe process output masks recognized data and keeps the exit code', async () => {
+  const execute = createProcessExecutor({ shell: profile, timeoutMs: 10000, outputLimitBytes: 65536 });
+  const result = await execute(snapshot(process.platform === 'win32'
+    ? "Write-Output 'contact demo@example.invalid'; exit 7"
+    : "printf 'contact demo@example.invalid'; exit 7"), new AbortController().signal);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.exitCode, 7);
+  assert.match(result.stdout, /contact \[EMAIL_1\]/);
+  assert.equal(result.outputProtection?.stdout.decision, 'masked');
 });

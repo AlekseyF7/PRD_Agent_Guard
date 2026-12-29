@@ -15,6 +15,7 @@
     "guard:server": "node dist/src/mcp/main.js",
     "guard:check": "npm run build && node scripts/check-guard.mjs",
     "guard:opencode": "npm run build && node scripts/setup-opencode.mjs",
+    "guard:gigacode": "npm run build && node scripts/setup-gigacode.mjs",
     "vscode:package": "npm run build && node scripts/package-vscode.mjs"
   },
   "devDependencies": {
