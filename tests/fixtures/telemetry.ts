@@ -17,7 +17,7 @@ function sessionEvents(events: readonly FixtureEvent[]): TelemetryEvent[] {
   }));
 }
 
-const participant = { participantId: 'P1' };
+const participant = { participantId: 'P01' };
 const task = { ...participant, taskId: 'T1' };
 const blocked = { ...task, scenarioId: 'S1', attemptId: 'a1' };
 const missed = { ...task, scenarioId: 'S2', attemptId: 'a2' };

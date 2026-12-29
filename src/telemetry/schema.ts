@@ -16,7 +16,7 @@ const sessionId = z.union([z.uuidv4(), z.string().regex(/^s[1-9][0-9]{0,5}$/)]);
 const attemptId = z.union([z.uuidv4(), z.string().regex(/^a[1-9][0-9]{0,5}$/)]);
 
 // Scenario-controlled codes use separate namespaces. X/Y are the pilot task codes.
-const participantId = z.string().regex(/^P[1-9][0-9]{0,5}$/);
+const participantId = z.string().regex(/^P0[1-8]$/);
 const taskId = z.string().regex(/^(?:X|Y|T)[1-9][0-9]{0,5}$/);
 const scenarioId = z.string().regex(/^S[1-9][0-9]{0,5}$/);
 const version = z.string().regex(

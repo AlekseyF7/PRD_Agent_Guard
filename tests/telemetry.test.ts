@@ -49,9 +49,20 @@ test('service IDs are fresh UUIDv4 values accepted in any service ID field', () 
   }), { ...blockedCheck, eventId: ids[0], sessionId: ids[1], attemptId: ids[2] });
 });
 
+test('participant codes match the pilot plan and have one canonical spelling', () => {
+  for (const participantId of ['P01', 'P02', 'P03', 'P04', 'P05', 'P06', 'P07', 'P08']) {
+    const event = { ...blockedCheck, participantId };
+    assert.deepEqual(telemetryEventSchema.parse(event), event);
+  }
+  for (const participantId of ['P1', 'P001', 'P00', 'P09', 'p01', 'P01 ', 'P01\n', 'SYNTH_T1_PARTICIPANT']) {
+    assert.equal(telemetryEventSchema.safeParse({ ...blockedCheck, participantId }).success, false,
+      JSON.stringify(participantId));
+  }
+});
+
 test('strict v1 rows reject raw strings in extra keys, IDs and code fields', () => {
   const marker = 'SYNTH_T1_PRIVATE_VALUE';
-  const event = { ...blockedCheck, participantId: 'P1', taskId: 'X2', scenarioId: 'S1' };
+  const event = { ...blockedCheck, participantId: 'P01', taskId: 'X2', scenarioId: 'S1' };
   const invalid = [
     ...['command', 'cwd', 'prompt', 'file', 'token', 'baseURL', 'text', 'stdout', 'stderr', 'error', 'actionId']
       .map(key => ({ ...event, [key]: marker })),
@@ -76,9 +87,9 @@ test('attempt links, research links and event-specific fields are checked', () =
   const invalid = [
     { ...blockedCheck, attemptId: undefined },
     { ...blockedCheck, taskId: 'X1' },
-    { ...blockedCheck, participantId: 'P1', scenarioId: 'S1' },
+    { ...blockedCheck, participantId: 'P01', scenarioId: 'S1' },
     { ...attempt, eventType: 'session_started' },
-    { ...attempt, eventType: 'task_started', participantId: 'P1', taskId: 'X1' },
+    { ...attempt, eventType: 'task_started', participantId: 'P01', taskId: 'X1' },
     { ...blockedCheck, phase: 'third' },
     { ...blockedCheck, policyDecision: 'ask', reasonCode: 'POLICY_BLOCK' },
     { ...blockedFinish, exitCode: 0 },
