@@ -1,4 +1,5 @@
 import { lstatSync } from 'node:fs';
+import { checkUnmaskable, createTransferFilter } from '../security/transfer.js';
 import type { Action, Explanation, UserDecision } from '../core/types.js';
 import type { AttemptView, ExecutionDependencies, ExecutionResult, HistoryEntry } from './types.js';
 
@@ -50,9 +51,10 @@ export function createExecutionService(initial: ExecutionDependencies) {
       if (signal.aborted) return no('CANCELLED', 'Попытка отменена.', action.actionId);
       if (explanation.actionId !== action.actionId) return no('ACTION_MISMATCH', 'Ответ относится к другому действию.', action.actionId);
       // Snapshot the explanation too; integrations cannot mutate an in-flight card.
+      const dataProtection = explanation.dataProtection ? { dataProtection: structuredClone(explanation.dataProtection) } : {};
       explanation = explanation.status === 'available'
-        ? Object.freeze({ actionId: action.actionId, status: 'available', text: explanation.text })
-        : Object.freeze({ actionId: action.actionId, status: 'unavailable', error: Object.freeze({ ...explanation.error }) });
+        ? Object.freeze({ actionId: action.actionId, status: 'available', text: explanation.text, ...dataProtection })
+        : Object.freeze({ actionId: action.actionId, status: 'unavailable', error: Object.freeze({ ...explanation.error }), ...dataProtection });
       if (explanation.status === 'available' && !explanation.text.trim()) return no('INVALID_EXPLANATION', 'Некорректный ответ объяснения.', action.actionId);
       view = Object.freeze({ phase: 'waiting', action, shell: current.shell, explanation });
       const waitController = new AbortController();
@@ -83,14 +85,16 @@ export function createExecutionService(initial: ExecutionDependencies) {
       let action: Action | undefined; let attempt: AttemptView | undefined; let decision: UserDecision | undefined;
       const result = await run(input, signal, (a, v, d) => { action = a; attempt = v; decision = d; });
       if (!(result.status === 'not_executed' && result.code === 'BUSY')) {
+        const filter = createTransferFilter();
+        const historyText = (text: string) => checkUnmaskable(text) ? '[Данные скрыты]' : filter.mask(deps.redactHistory?.(text) ?? text);
         last = result;
         let shortened = false;
         const clip = (text: string, limit: number) => { if (text.length > limit) { shortened = true; return text.slice(0, limit); } return text; };
         const brief = result.status === 'not_executed' ? result : Object.freeze({ ...result, stdout: clip(result.stdout, 4096), stderr: clip(result.stderr, 4096) });
         const explanation = attempt?.explanation;
         const entry = { finishedAt: new Date().toISOString(),
-          ...(action ? { command: clip(action.command, 8192), cwd: action.cwd } : {}),
-          ...(explanation ? { explanation: clip(explanation.status === 'available' ? explanation.text : explanation.error.message, 4096) } : {}),
+          ...(action ? { command: clip(historyText(action.command), 8192), cwd: historyText(action.cwd) } : {}),
+          ...(explanation ? { explanation: clip(historyText(explanation.status === 'available' ? explanation.text : explanation.error.message), 4096) } : {}),
           ...(decision ? { decision: decision.outcome } : {}),
           result: brief, shortened };
         history.push(Object.freeze(entry)); if (history.length > 50) history.shift();

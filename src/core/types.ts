@@ -1,3 +1,5 @@
+import type { TransferCheck } from '../security/transfer.js';
+
 export const POLICY_CATEGORIES = [
   'file_delete', 'git_destructive', 'git_force_push', 'outside_workspace',
 ] as const;
@@ -30,9 +32,9 @@ export type CheckResult =
   | { readonly decision: 'block'; readonly code: CheckError; readonly reason: string };
 // allow зарезервирован контрактом для Fast; Paranoid его не возвращает.
 export type Decision = 'allow' | 'ask' | 'block';
-export type Explanation =
+export type Explanation = { readonly dataProtection?: Readonly<Partial<Record<'request' | 'response', TransferCheck>>> } & (
   | { readonly actionId: string; readonly status: 'available'; readonly text: string }
-  | { readonly actionId: string; readonly status: 'unavailable'; readonly error: { readonly code: string; readonly message: string } };
+  | { readonly actionId: string; readonly status: 'unavailable'; readonly error: { readonly code: string; readonly message: string } });
 export interface UserDecision {
   readonly actionId: string;
   readonly outcome: 'allow_once' | 'allow_once_without_explanation' | 'deny' | 'cancel' | 'no_answer' | 'error';

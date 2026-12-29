@@ -1,4 +1,7 @@
+import { parseCommand } from '../core/shell.js';
 import type { Explanation } from '../core/types.js';
+import { checkUnmaskable, createTransferFilter, referencesConfidentialFile, withheld } from '../security/transfer.js';
+import type { TransferCheck } from '../security/transfer.js';
 import { environmentKeySource } from './credentials.js';
 import { buildMessages } from './prompt.js';
 import { copyAction, correlationId, parseSettings } from './validation.js';
@@ -19,10 +22,11 @@ const messages: Record<LlmErrorCode, string> = {
   INVALID_RESPONSE: 'Нет завершённого текстового объяснения в поддерживаемом формате.',
   REQUEST_TOO_LARGE: 'Данные действия превышают предел запроса.',
   RESPONSE_TOO_LARGE: 'Ответ сервиса превышает допустимый размер.',
-  SENSITIVE_DATA: 'Обнаружен текущий ключ в данных; объяснение не передаётся.',
+  SENSITIVE_DATA: 'В данных обнаружен защищённый фрагмент. Показаны данные локальной проверки.',
 };
-function unavailable(actionId: string, code: LlmErrorCode): Explanation {
-  return Object.freeze({ actionId, status: 'unavailable', error: Object.freeze({ code, message: messages[code] }) });
+function unavailable(actionId: string, code: LlmErrorCode, transfer?: TransferCheck, channel: 'request' | 'response' = 'request'): Explanation {
+  return Object.freeze({ actionId, status: 'unavailable', error: Object.freeze({ code, message: messages[code] }),
+    ...(transfer ? { dataProtection: { [channel]: transfer } } : {}) });
 }
 class BodyTooLarge extends Error {}
 class InvalidBody extends Error {}
@@ -72,6 +76,7 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
   const settings = parseSettings(input);
   const resolveApiKey = dependencies.resolveApiKey ?? environmentKeySource();
   const fetchApi = dependencies.fetch ?? globalThis.fetch;
+  const protectedLiterals = [...(dependencies.protectedLiterals ?? [])];
   const endpoint = `${settings.baseURL}/chat/completions`;
 
   async function explain(inputAction: unknown): Promise<Explanation> {
@@ -79,10 +84,9 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
     if (!action) return unavailable(correlationId(inputAction), 'INVALID_ACTION');
     const actionId = action.actionId;
     // All action values and settings are copied before asynchronous dependencies run.
-    const body = JSON.stringify({ model: settings.model, messages: buildMessages(action), stream: false });
     const actionText = [action.command, action.cwd, ...action.affectedPaths,
       ...action.risks.flatMap(risk => [risk.ruleId, risk.category, risk.reason])].join('\n');
-    if (Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES) return unavailable(actionId, 'REQUEST_TOO_LARGE');
+    if (Buffer.byteLength(actionText, 'utf8') > MAX_BODY_BYTES) return unavailable(actionId, 'REQUEST_TOO_LARGE');
     const controller = new AbortController();
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -93,7 +97,7 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
       }, settings.timeoutMs);
     });
 
-    async function perform(): Promise<Explanation> {
+    const perform = async (): Promise<Explanation> => {
       let key: string | undefined;
       if (settings.authMode === 'apiKey') {
         try { key = await resolveApiKey(settings.credentialRef!); }
@@ -101,8 +105,39 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
         if (signal.aborted) return unavailable(actionId, 'TIMEOUT');
         if (key === undefined || key === '') return unavailable(actionId, 'MISSING_API_KEY');
         if (typeof key !== 'string' || !key.trim() || key !== key.trim() || /[\r\n\0]/.test(key)) return unavailable(actionId, 'INVALID_API_KEY');
-        if (body.includes(key) || actionText.includes(key)) return unavailable(actionId, 'SENSITIVE_DATA');
       }
+      const known = new Set(dependencies.knownSecrets?.());
+      if (key) known.add(key);
+      const protectedInput = checkUnmaskable(actionText, known, protectedLiterals);
+      if (protectedInput) return unavailable(actionId, 'SENSITIVE_DATA', protectedInput);
+      // Multiline commands and environment assignments can carry arbitrary payloads.
+      const envAssignment = /^[A-Za-z_][A-Za-z0-9_]*=/;
+      const hasEnvValues = parseCommand(action.command).segments.some(segment =>
+        envAssignment.test(segment[0]!.value) ||
+        (segment[0]!.value === 'env' && segment.some(token => envAssignment.test(token.value))));
+      if (/[\r\n]|\$env:[\w]+\s*=/i.test(action.command) || hasEnvValues || referencesConfidentialFile(actionText)) {
+        return unavailable(actionId, 'SENSITIVE_DATA', withheld('UNVERIFIED_INPUT', 'INPUT'));
+      }
+      const filter = createTransferFilter();
+      const cwd = filter.label('PATH', action.cwd);
+      const affectedPaths = action.affectedPaths.map(path => filter.label('PATH', path));
+      const paths = new Map(action.affectedPaths.map((path, i) => [path, affectedPaths[i]!]));
+      paths.set(action.cwd, cwd);
+      const knownPaths = [...paths]
+        .filter(([path]) => path !== '/' && !/^[A-Z]:[\\/]$/i.test(path))
+        .sort(([a], [b]) => b.length - a.length);
+      let command = action.command;
+      for (const [path, label] of knownPaths) command = command.replaceAll(path, label);
+      const messages = buildMessages({ ...action, cwd, affectedPaths, command: filter.mask(command),
+        risks: action.risks.map(risk => ({ ...risk, ruleId: filter.mask(risk.ruleId), reason: filter.mask(risk.reason) })) });
+      const requestCheck = filter.result();
+      const body = JSON.stringify({ model: settings.model, messages, stream: false });
+      const protectedBody = checkUnmaskable(body, known, protectedLiterals) ?? checkUnmaskable(settings.model, known, protectedLiterals);
+      if ([settings.model, ...messages.map(message => message.content)].some(text => createTransferFilter().mask(text) !== text)) {
+        return unavailable(actionId, 'SENSITIVE_DATA', withheld('UNVERIFIED_INPUT', 'INPUT'));
+      }
+      if (protectedBody) return unavailable(actionId, 'SENSITIVE_DATA', protectedBody);
+      if (Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES) return unavailable(actionId, 'REQUEST_TOO_LARGE');
       try {
         signal.throwIfAborted();
         const response = await fetchApi(endpoint, {
@@ -117,21 +152,25 @@ export function createLlmClient(input: unknown, dependencies: LlmDependencies = 
           const status = response.status;
           const code = status === 401 || status === 403 ? 'AUTH_ERROR' : status === 429 ? 'RATE_LIMIT'
             : status >= 500 ? 'SERVER_ERROR' : 'HTTP_ERROR';
-          return unavailable(actionId, code);
+          return unavailable(actionId, code, requestCheck);
         }
         const raw = await readBody(response, signal);
         signal.throwIfAborted();
         // A provider must not be able to echo the known credential into logs/results.
-        if (key && raw.includes(key)) return unavailable(actionId, 'SENSITIVE_DATA');
+        const protectedRaw = checkUnmaskable(raw, known, protectedLiterals);
+        if (protectedRaw) return unavailable(actionId, 'SENSITIVE_DATA', protectedRaw, 'response');
         const text = explanationText(raw);
-        if (!text) return unavailable(actionId, 'INVALID_RESPONSE');
-        if (key && text.includes(key)) return unavailable(actionId, 'SENSITIVE_DATA');
-        return Object.freeze({ actionId, status: 'available', text });
+        if (!text) return unavailable(actionId, 'INVALID_RESPONSE', requestCheck);
+        const protectedText = checkUnmaskable(text, known, protectedLiterals);
+        if (protectedText) return unavailable(actionId, 'SENSITIVE_DATA', protectedText, 'response');
+        const responseFilter = createTransferFilter();
+        return Object.freeze({ actionId, status: 'available', text: responseFilter.mask(text),
+          dataProtection: { request: requestCheck, response: responseFilter.result() } });
       } catch (error) {
         return unavailable(actionId, signal.aborted ? 'TIMEOUT' : error instanceof BodyTooLarge ? 'RESPONSE_TOO_LARGE'
-          : error instanceof InvalidBody ? 'INVALID_RESPONSE' : 'NETWORK_ERROR');
+          : error instanceof InvalidBody ? 'INVALID_RESPONSE' : 'NETWORK_ERROR', requestCheck);
       }
-    }
+    };
     try { return await Promise.race([perform(), deadline]); }
     finally { if (timer !== undefined) clearTimeout(timer); }
   }

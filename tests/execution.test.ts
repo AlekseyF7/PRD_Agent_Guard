@@ -130,7 +130,7 @@ test('real safe process output is capped while streaming', async () => {
   const execute = createProcessExecutor({ shell: profile, timeoutMs: 10000, outputLimitBytes: 32 });
   const command = process.platform === 'win32' ? "Write-Output ('x' * 10000)" : "i=0; while [ $i -lt 1000 ]; do printf x; i=$((i+1)); done";
   const result = await execute(snapshot(command), new AbortController().signal);
-  assert.equal(result.stdoutTruncated, true); assert.equal(Buffer.byteLength(result.stdout), 32);
+  assert.equal(result.stdoutTruncated, true); assert.equal(result.stdout, ''); assert.equal(result.outputProtection?.stdout.decision, 'withheld');
 });
 test('real process timeout/cancellation are distinct from normal completion', async () => {
   for (const cancel of [false, true]) {
@@ -154,4 +154,15 @@ test('missing execution cwd gives a safe spawn error', async () => {
   const execute = createProcessExecutor({ shell: profile, timeoutMs: 1000, outputLimitBytes: 64 });
   const result = await execute({ ...snapshot('echo synthetic'), cwd: join(root, 'missing-directory') }, new AbortController().signal);
   assert.equal(result.status, 'execution_error'); assert.equal(result.code, 'SPAWN_ERROR');
+});
+
+test('safe process output masks recognized data and keeps the exit code', async () => {
+  const execute = createProcessExecutor({ shell: profile, timeoutMs: 10000, outputLimitBytes: 65536 });
+  const result = await execute(snapshot(process.platform === 'win32'
+    ? "Write-Output 'contact demo@example.invalid'; exit 7"
+    : "printf 'contact demo@example.invalid'; exit 7"), new AbortController().signal);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.exitCode, 7);
+  assert.match(result.stdout, /contact \[EMAIL_1\]/);
+  assert.equal(result.outputProtection?.stdout.decision, 'masked');
 });

@@ -116,3 +116,31 @@ test('known panel secret is redacted from an approved process result', async () 
     assert.ok(JSON.stringify(result).includes('[REDACTED]'));
   } finally { await runtime.close(); }
 });
+
+test('withheld explanation still permits exact approved execution without leaking protected output or history', async () => {
+  const marker = 'synthetic-private-report-value';
+  const file = 'protected-result.txt';
+  const command = process.platform === 'win32'
+    ? `Set-Content -NoNewline -LiteralPath ${file} -Value '${marker}'; Write-Output '${marker}'`
+    : `printf '%s' '${marker}' > ${file}; printf '%s' '${marker}'`;
+  let requests = 0;
+  const runtime = await createRuntime({ ...config, protectedLiterals: [marker] }, {
+    fetch: async (...args) => { requests++; return fakeFetch(...args); },
+  });
+  try {
+    const attempt = runtime.service.run({ command, cwd: workspace });
+    const card = await untilPending(runtime.panel.url);
+    assert.equal(card.action.command, command);
+    assert.equal(card.explanation.status, 'unavailable');
+    assert.equal(card.explanation.dataProtection.request.reasonCode, 'LOCAL_PATTERN');
+    assert.equal((await decide(runtime.panel.url, card, 'allow_once_without_explanation')).status, 200);
+    const result = await attempt;
+    assert.equal(requests, 0);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout, '');
+    assert.equal(result.outputProtection?.stdout.decision, 'withheld');
+    assert.equal(readFileSync(join(workspace, file), 'utf8'), marker);
+    assert.ok(!JSON.stringify(runtime.service.history()).includes(marker));
+  } finally { await runtime.close(); }
+});
