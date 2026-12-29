@@ -24,8 +24,8 @@ export async function createRuntime(
   storage = createTelemetryStorage(),
 ) {
   const collector = telemetry ?? createTelemetryCollector({ storage });
-  const telemetryPanel = createTelemetryPanel(collector, storage);
   const initial = runtimeConfigSchema.parse(input);
+  const telemetryPanel = createTelemetryPanel(collector, storage, initial.pilot);
   const loaded = store?.load();
   let config = runtimeConfigSchema.parse({ ...initial, ...(loaded === undefined ? {} : settingsSchema.parse(loaded)) });
   let configured = loaded !== undefined;
@@ -65,7 +65,7 @@ export async function createRuntime(
     };
     return { core, llm, dependencies };
   };
-  const service = createExecutionService(components(config).dependencies, { collector });
+  const service = createExecutionService(components(config).dependencies, { collector, ...(initial.pilot ? { pilot: initial.pilot } : {}) });
   const metadata = () => ({ configured, settings: { policies: config.policies, llm: config.llm },
     hasKey: config.llm.authMode === 'apiKey' && (config.llm.credentialRef?.startsWith('vscode:') ? !!keys.get(config.llm.credentialRef) : false) });
   const admin = async (path: string, input?: unknown) => {

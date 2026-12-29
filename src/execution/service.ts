@@ -3,7 +3,7 @@ import type { Action, Explanation, UserDecision } from '../core/types.js';
 import type { AttemptView, ExecutionDependencies, ExecutionResult, HistoryEntry } from './types.js';
 import { startExecutionAttempt, type AttemptTelemetry } from '../telemetry/attempt.js';
 import type { TelemetryCollector } from '../telemetry/collector.js';
-import { telemetryAttemptReasonSchema, telemetryLlmReasonSchema, telemetryModelSchema, telemetryRuleIdSchema } from '../telemetry/schema.js';
+import { telemetryAttemptReasonSchema, telemetryLlmReasonSchema, telemetryModelSchema, telemetryRuleIdSchema, type PilotContext } from '../telemetry/schema.js';
 
 function footprint(action: Action): string {
   return JSON.stringify([action.cwd, ...action.affectedPaths].map(path => {
@@ -29,8 +29,9 @@ interface AttemptProgress {
 
 export function createExecutionService(initial: ExecutionDependencies, {
   collector,
+  pilot,
   monotonicNow = () => performance.now(),
-}: { collector?: TelemetryCollector; monotonicNow?: () => number } = {}) {
+}: { collector?: TelemetryCollector; pilot?: PilotContext; monotonicNow?: () => number } = {}) {
   let deps = initial;
   let active: AbortController | undefined;
   let view: AttemptView | undefined;
@@ -199,7 +200,7 @@ export function createExecutionService(initial: ExecutionDependencies, {
   }
 
   async function finishRun(input: unknown, external?: AbortSignal): Promise<ExecutionResult> {
-    const telemetry = startExecutionAttempt(collector);
+    const telemetry = startExecutionAttempt(collector, pilot);
     const progress: AttemptProgress = {};
     const result = await perform(input, external, telemetry, progress);
     const { action, attempt, decision, checkMs, executionMs } = progress;

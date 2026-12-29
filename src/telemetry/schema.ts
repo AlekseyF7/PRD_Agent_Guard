@@ -24,6 +24,14 @@ const version = z.string().regex(
 );
 const buildVersion = z.union([version, z.string().regex(/^[0-9a-f]{40}$/)]);
 
+export const pilotContextSchema = z.strictObject({
+  participantId, taskId, scenarioId,
+  client: z.enum(['opencode', 'vscode', 'gigacode']),
+  clientVersion: version,
+  buildVersion,
+});
+export type PilotContext = z.infer<typeof pilotContextSchema>;
+
 const duration = z.number().nonnegative();
 const count = z.int().nonnegative();
 const operation = z.enum(['execute_command', 'unknown'] satisfies (Action['operation'] | 'unknown')[]);
