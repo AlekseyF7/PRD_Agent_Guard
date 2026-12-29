@@ -9,6 +9,8 @@ export type ApiKeySource = (credentialRef: string) => string | undefined | Promi
 export interface LlmDependencies {
   readonly resolveApiKey?: ApiKeySource;
   readonly fetch?: typeof globalThis.fetch;
+  readonly knownSecrets?: () => Iterable<string>;
+  readonly protectedLiterals?: readonly string[];
 }
 export type LlmErrorCode =
   | 'INVALID_ACTION' | 'MISSING_API_KEY' | 'INVALID_API_KEY' | 'CREDENTIAL_ERROR'

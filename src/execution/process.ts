@@ -1,6 +1,8 @@
 import { spawn, execFile, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import { win32 } from 'node:path';
+import { checkUnmaskable, createTransferFilter, referencesConfidentialFile, withheld } from '../security/transfer.js';
+import type { TransferClass } from '../security/transfer.js';
 import type { Action } from '../core/types.js';
 import type { ProcessResult, ShellProfile } from './types.js';
 
@@ -13,7 +15,7 @@ export function shellCommand(command: string, profile: ShellProfile, systemRoot 
   return profile === 'posix-sh' ? { file: '/bin/sh', args: ['-c', command] }
     : { file: win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')] };
 }
-export function createProcessExecutor(options: { shell: ShellProfile; timeoutMs: number; outputLimitBytes: number; redact?: (text: string) => string }) {
+export function createProcessExecutor(options: { shell: ShellProfile; timeoutMs: number; outputLimitBytes: number; redact?: (text: string) => string; protectedLiterals?: readonly string[] }) {
   if (![options.timeoutMs, options.outputLimitBytes].every(n => Number.isSafeInteger(n) && n > 0 && n <= 2_147_483_647)) throw new Error('Invalid execution limits');
   return (action: Action, signal: AbortSignal): Promise<ProcessResult> => new Promise(resolve => {
     const blank = { stdout: '', stderr: '', stdoutTruncated: false, stderrTruncated: false, exitCode: null };
@@ -34,7 +36,31 @@ export function createProcessExecutor(options: { shell: ShellProfile; timeoutMs:
       signal.removeEventListener('abort', cancel);
       resolve(result);
     }
-    const text = () => ({ stdout: redact(Buffer.concat(out).toString('utf8')), stderr: redact(Buffer.concat(err).toString('utf8')), stdoutTruncated: outCut, stderrTruncated: errCut });
+    const text = () => {
+      const filter = createTransferFilter();
+      const confidentialTarget = referencesConfidentialFile([action.command, ...action.affectedPaths].join('\n'));
+      function read(chunks: Buffer[], truncated: boolean) {
+        const hidden = withheld('UNVERIFIED_INPUT', 'INPUT');
+        if (truncated || (confidentialTarget && chunks.length)) return { text: '', protection: hidden };
+        let original: string;
+        try { original = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)); }
+        catch { return { text: '', protection: hidden }; }
+        const blocked = checkUnmaskable(original, [], options.protectedLiterals);
+        if (blocked) return { text: '', protection: blocked };
+        const redacted = redact(original);
+        const classes = new Set<TransferClass>();
+        const masked = filter.mask(redacted, classes);
+        if (masked !== original) {
+          if (redacted !== original) classes.add('TOKEN');
+          return { text: masked, protection: { decision: 'masked' as const, reasonCode: 'MASKED_DATA' as const, dataClasses: [...classes] } };
+        }
+        return { text: masked, protection: { decision: 'pass' as const, reasonCode: 'CLEAR' as const, dataClasses: [] } };
+      }
+      const stdout = read(out, outCut);
+      const stderr = read(err, errCut);
+      return { stdout: stdout.text, stderr: stderr.text, stdoutTruncated: outCut, stderrTruncated: errCut,
+        outputProtection: { stdout: stdout.protection, stderr: stderr.protection } };
+    };
     function kill() {
       if (options.shell === 'posix-sh') { try { if (child.pid) process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }
       else if (child.pid) {
